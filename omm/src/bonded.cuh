@@ -14,7 +14,9 @@ struct TorsionTerm { int i, j, k, l, n; float phase, kk; };
 
 __device__ __forceinline__ float3 dvec(const float4* x, int a, int b) {     // x_a - x_b, minimum image
     float4 p = x[a], q = x[b];
-    return make_float3(wrap(p.x - q.x, 0), wrap(p.y - q.y, 1), wrap(p.z - q.z, 2));
+    // (a triclinic box's image: a term across its c face moves in x and y too)
+    float dx = p.x - q.x, dy = p.y - q.y, dz = p.z - q.z; wrap3(dx, dy, dz);
+    return make_float3(dx, dy, dz);
 }
 __device__ __forceinline__ void addf(float4* f, int a, float x, float y, float z) {
     atomicAdd(&f[a].x, x); atomicAdd(&f[a].y, y); atomicAdd(&f[a].z, z);
@@ -91,11 +93,15 @@ __device__ __forceinline__ void sumChunk(int b0, int nslots, const float4* slot,
 #pragma unroll
     for (int it = 0; it < SCH / 32; it++) {
         float x = g[it].x, y = g[it].y, z = g[it].z; const int ow = o[it];
+        // the run's first lane: an atom can come back after others within 32 slots (its slots of the next kind), and
+        // the scan must not add an earlier run of it across them
+        const int before = __shfl_up_sync(0xffffffffu, ow, 1);
+        const unsigned heads = __ballot_sync(0xffffffffu, l == 0 || ow != before);
+        const int start = 31 - __clz(heads & (0xffffffffu >> (31 - l)));
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
             float xs = __shfl_up_sync(0xffffffffu, x, d), ys = __shfl_up_sync(0xffffffffu, y, d), zs = __shfl_up_sync(0xffffffffu, z, d);
-            int os = __shfl_up_sync(0xffffffffu, ow, d);
-            if (l >= d && os == ow) { x += xs; y += ys; z += zs; }
+            if (l - d >= start) { x += xs; y += ys; z += zs; }
         }
         int on = __shfl_down_sync(0xffffffffu, ow, 1);
         if (ow >= 0 && (l == 31 || on != ow)) { atomicAdd(&f[ow].x, x); atomicAdd(&f[ow].y, y); atomicAdd(&f[ow].z, z); }

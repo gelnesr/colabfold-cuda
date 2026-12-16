@@ -1038,10 +1038,11 @@ __global__ void ommAdvanceCtx(long long* ctxStep, int by) { *ctxStep += by; }
 
 // ---- the kernel
 class IntegrateOmmLangevinMiddleKernel : public KernelImpl {
+    OmmCtxGuard ctxGuard;   // (first: destroyed last)
 public:
     static std::string Name() { return "IntegrateOmmLangevinMiddle"; }
     IntegrateOmmLangevinMiddleKernel(std::string name, const Platform& platform, CudaContext& cu) : KernelImpl(name, platform), cu(cu) {}
-    ~IntegrateOmmLangevinMiddleKernel() { shared->prevSet = false; shared->evPrev = nullptr; if (evPrev) cudaEventDestroy(evPrev); for (auto& [len, g] : graphs) cudaGraphExecDestroy(g); for (void* p : {(void*)nhState, (void*)keBins, (void*)baroS, (void*)baroMol, (void*)baroOrder, (void*)baroCentre, (void*)baroInv, (void*)baroF, (void*)baroG}) if (p) cudaFree(p); for (void* p : bigMem) cudaFree(p); nat.release(); }
+    ~IntegrateOmmLangevinMiddleKernel() { ctxGuard.enter(cu); shared->prevSet = false; shared->evPrev = nullptr; if (evPrev) cudaEventDestroy(evPrev); for (auto& [len, g] : graphs) cudaGraphExecDestroy(g); for (void* p : {(void*)nhState, (void*)keBins, (void*)baroS, (void*)baroMol, (void*)baroOrder, (void*)baroCentre, (void*)baroInv, (void*)baroF, (void*)baroG}) if (p) cudaFree(p); for (void* p : bigMem) cudaFree(p); nat.release(); }
     void initialize(const System& system, const OmmLangevinMiddleIntegrator& integ);
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
@@ -1804,15 +1805,15 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
         if (k < len) { ent = list[base+k]; ex = lexcl[base+k]; }
         real4 pjn; OMM_PT qn[OMM_NPER];
 #if !OMM_SPARSE
-        pjn = spos[ent >> 6];
+        pjn = spos[ent >> 7];
 #pragma unroll
-        for (int q = 0; q < OMM_NPER; q++) qn[q] = sprm[(size_t) (ent >> 6)*OMM_NPER+q];
+        for (int q = 0; q < OMM_NPER; q++) qn[q] = sprm[(size_t) (ent >> 7)*OMM_NPER+q];
 #endif
 #if OMM_GROUPS
-        unsigned long long gn1 = sgrp[2*(ent >> 6)], gn2 = sgrp[2*(ent >> 6)+1];
+        unsigned long long gn1 = sgrp[2*(ent >> 7)], gn2 = sgrp[2*(ent >> 7)+1];
 #endif
         for (; k < len; k += 32) {
-            const int sj = ent >> 6, code = ent & 63; const unsigned int exc = ex; real4 pj = pjn; OMM_PT qj[OMM_NPER];
+            const int sj = ent >> 7, code = ent & 127; const unsigned int exc = ex; real4 pj = pjn; OMM_PT qj[OMM_NPER];
 #pragma unroll
             for (int q = 0; q < OMM_NPER; q++) qj[q] = qn[q];
 #if OMM_GROUPS
@@ -1821,12 +1822,12 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
             if (k + 32 < len) {
                 ent = list[base+k+32]; ex = lexcl[base+k+32];
 #if !OMM_SPARSE
-                pjn = spos[ent >> 6];
+                pjn = spos[ent >> 7];
 #pragma unroll
-                for (int q = 0; q < OMM_NPER; q++) qn[q] = sprm[(size_t) (ent >> 6)*OMM_NPER+q];
+                for (int q = 0; q < OMM_NPER; q++) qn[q] = sprm[(size_t) (ent >> 7)*OMM_NPER+q];
 #endif
 #if OMM_GROUPS
-                gn1 = sgrp[2*(ent >> 6)]; gn2 = sgrp[2*(ent >> 6)+1];
+                gn1 = sgrp[2*(ent >> 7)]; gn2 = sgrp[2*(ent >> 7)+1];
 #endif
             }
 #if OMM_GROUPS
@@ -1837,7 +1838,7 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
 #pragma unroll
             for (int q = 0; q < OMM_NPER; q++) qj[q] = sprm[(size_t) sj*OMM_NPER+q];
 #endif
-            const real s1 = (real) (code/9-2), s2 = (real) (code/3%3-1), s3 = (real) (code%3-1);
+            const real s1 = (real) (code/15-3), s2 = (real) (code/3%5-2), s3 = (real) (code%3-1);
             pj.x += s1*ax+s2*bx+s3*cx; pj.y += s2*by+s3*cy; pj.z += s3*cz;
             real gx = 0, gy = 0, gz = 0;
 #pragma unroll
@@ -1980,11 +1981,11 @@ __device__ __forceinline__ void ommFusedBody(int ngroups, int nslots, const int*
     const int lcap = *lcapP; const size_t base = (size_t) g*lcap;
     int k = l, ent = 0, len = 0, gov = 0; unsigned int ex = 0;
     if (live) { len = llen[g]; gov = govf[g]; if (k < len && !gov) { ent = __ldg(list+base+k); ex = __ldg(lexcl+base+k); } }
-    float4 pjn = __ldg(spos+(ent >> 6)); float2 ljn = __ldg(slj+(ent >> 6)); float qn[OMM_NPER];
+    float4 pjn = __ldg(spos+(ent >> 7)); float2 ljn = __ldg(slj+(ent >> 7)); float qn[OMM_NPER];
 #pragma unroll
-    for (int q = 0; q < OMM_NPER; q++) qn[q] = __ldg(sprm+(size_t) (ent >> 6)*OMM_NPER+q);
+    for (int q = 0; q < OMM_NPER; q++) qn[q] = __ldg(sprm+(size_t) (ent >> 7)*OMM_NPER+q);
 #if OMM_GROUPS
-    unsigned long long gn1 = __ldg(sgrp+2*(ent >> 6)), gn2 = __ldg(sgrp+2*(ent >> 6)+1);
+    unsigned long long gn1 = __ldg(sgrp+2*(ent >> 7)), gn2 = __ldg(sgrp+2*(ent >> 7)+1);
 #endif
     if (live && l < 8) {
         const int s = g*8+l; float4 p = spos[s]; p.w *= OMM_KC; ip[wl][l] = p; il[wl][l] = slj[s];
@@ -2007,21 +2008,21 @@ __device__ __forceinline__ void ommFusedBody(int ngroups, int nslots, const int*
 #endif
     if (!gov) {
         for (; k < len; k += 32) {
-            const int sj = ent >> 6, code = ent & 63; const unsigned int exc = ex; float4 pj = pjn; const float2 lj = ljn; float qj[OMM_NPER];
+            const int sj = ent >> 7, code = ent & 127; const unsigned int exc = ex; float4 pj = pjn; const float2 lj = ljn; float qj[OMM_NPER];
 #pragma unroll
             for (int q = 0; q < OMM_NPER; q++) qj[q] = qn[q];
 #if OMM_GROUPS
             const unsigned long long j1 = gn1, j2 = gn2;
 #endif
             if (k + 32 < len) {
-                ent = __ldg(list+base+k+32); ex = __ldg(lexcl+base+k+32); pjn = __ldg(spos+(ent >> 6)); ljn = __ldg(slj+(ent >> 6));
+                ent = __ldg(list+base+k+32); ex = __ldg(lexcl+base+k+32); pjn = __ldg(spos+(ent >> 7)); ljn = __ldg(slj+(ent >> 7));
 #pragma unroll
-                for (int q = 0; q < OMM_NPER; q++) qn[q] = __ldg(sprm+(size_t) (ent >> 6)*OMM_NPER+q);
+                for (int q = 0; q < OMM_NPER; q++) qn[q] = __ldg(sprm+(size_t) (ent >> 7)*OMM_NPER+q);
 #if OMM_GROUPS
-                gn1 = __ldg(sgrp+2*(ent >> 6)); gn2 = __ldg(sgrp+2*(ent >> 6)+1);
+                gn1 = __ldg(sgrp+2*(ent >> 7)); gn2 = __ldg(sgrp+2*(ent >> 7)+1);
 #endif
             }
-            const float s1 = (float) (code/9-2), s2 = (float) (code/3%3-1), s3 = (float) (code%3-1);
+            const float s1 = (float) (code/15-3), s2 = (float) (code/3%5-2), s3 = (float) (code%3-1);
             pj.x += s1*ax+s2*bx+s3*cx; pj.y += s2*by+s3*cy; pj.z += s3*cz;
 #if OMM_GROUPS
             const bool cAny = ((all1 & j2) | (all2 & j1)) != 0ull;   // (a group holds a pair of this entry: the expression at all)
@@ -3091,6 +3092,9 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             // (the force's flags - a list or spread tile past its room - every few graphs: a synchronisation, ~0.1% of the run)
             if (!shared->links.empty() && ++launches % 4 == 0) {
                 CK(cudaStreamSynchronize(gs));
+                // (the device's box first: a list grown here uploads the host's constants, whose box was the moves' old one
+                // until the catch-up - the pair kernels then ran on it until the next accepted move: missed images, NaN)
+                baroCatchUp(context, st);
                 for (OmmLink* l : shared->links) { l->nb->checkFlags("OmmLangevinMiddleIntegrator"); if (l->nb->listsStale) { shared->generation++; warm = 0; } }   // (a list grown: steps taken directly, the force rebuilding it, graphs captured again)
             }
             // the box the moves left, for the host's mirrors - every few graphs (a synchronisation; until then the

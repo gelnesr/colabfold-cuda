@@ -15,7 +15,7 @@ constexpr int NPG = 8;            // Pg's terms (degree 7 in u): a compile-time 
                                   // (force rel RMS 8e-6 on DHFR against 5e-6 at degree 9; 6e-5 at degree 6)
 
 struct PairConsts {
-    float rc, rc2, inv_rc, two_inv_rc3, k_coul;   // k_coul = 138.935456 (OpenMM's 1/(4 pi eps0))
+    float rc, rc2, inv_rc, two_inv_rc3, k_coul;   // k_coul = 138.93545764438198 (OpenMM's ONE_4PI_EPS0)
     float L[3], invL[3];                          // the box's diagonal (a_x, b_y, c_z) and its inverse; with
     float bx, cx, cy;                             // OpenMM's reduced triclinic form's off-diagonal (b = (bx, by, 0), c = (cx, cy, cz),
                                                   // a = (ax, 0, 0); zero: rectangular), and the fractional transform's
@@ -161,7 +161,8 @@ __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const fl
         R dx = pa.x - pb.x, dy = pa.y - pb.y, dz = pa.z - pb.z;
         if (C.excPBC) wrap3T<R>(dx, dy, dz);
         else { const int4 ia = img[a], ib = img[b]; R tx, ty, tz; latticeT<R>(R(ia.x - ib.x), R(ia.y - ib.y), R(ia.z - ib.z), tx, ty, tz); dx += tx; dy += ty; dz += tz; }
-        const R r2 = dx * dx + dy * dy + dz * dz, ir = rsq<R>(r2), ir2 = ir * ir;
+        // (two atoms on one point: nothing, not 0 x inf)
+        const R r2 = dx * dx + dy * dy + dz * dz, ir = r2 > R(0) ? rsq<R>(r2) : R(0), ir2 = ir * ir;
         const R qe = C.k_coul * R(pr.x);
         R fr = qe * ir * ir2, ee = qe * ir;
         if (pr.z != 0.f) {

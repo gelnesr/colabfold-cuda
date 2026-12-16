@@ -36,6 +36,14 @@ using namespace OpenMM;
 #include <map>
 #include <algorithm>
 namespace OmmPlugin {
+// OpenMM's context current while a kernel is destroyed - its device memory, streams, events and the engine's cuFFT plans
+// freed in it - and put back after: a member declared first is destroyed last (a GPU in exclusive-process mode refuses
+// any other context)
+struct OmmCtxGuard {
+    CudaContext* cu = nullptr;
+    void enter(CudaContext& c) { c.pushAsCurrent(); cu = &c; }
+    ~OmmCtxGuard() { if (cu) cu->popAsCurrent(); }
+};
 // CutoffNonPeriodic below this many atoms takes every pair (allpairs.cuh, the cutoff applied in the pair kernel) rather
 // than the list in an internal box: measured on water droplets on an A100 (mixed, us a LangevinMiddle step, all pairs
 // against the list): 774 atoms 46 / 91, 1,692 56 / 105, 3,222 74 / 115, 5,310 132 / 129, 8,301 229 / 133
@@ -225,6 +233,7 @@ private:
     NonbondedForce nbf; Kernel inner;
 };
 class CalcOmmNonbondedKernel : public OmmNonbondedKernel {
+    OmmCtxGuard ctxGuard;   // (first: destroyed last)
 public:
     CalcOmmNonbondedKernel(std::string name, const Platform& platform, CudaContext& cu, bool multiDevice = false) : OmmNonbondedKernel(name, platform), cu(cu), multiDevice(multiDevice) {}
     ~CalcOmmNonbondedKernel();
@@ -293,8 +302,14 @@ private:
     void dropGraphs() { for (int p = 0; p < 4; p++) for (auto* g : {&gStep[p], &gRebuild[p]}) if (*g) { CK(cudaGraphExecDestroy(*g)); *g = nullptr; } }
 };
 CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() {
+    ctxGuard.enter(cu);
     if (shared) { auto& v = shared->links; v.erase(std::remove(v.begin(), v.end(), &link), v.end()); shared->generation++; for (OmmLink* o : v) o->nb->sharedConsts = v.size() > 1; }
-    dropGraphs();
+    for (int p = 0; p < 4; p++) for (auto* g : {&gStep[p], &gRebuild[p]}) if (*g) { cudaGraphExecDestroy(*g); *g = nullptr; }   // (no throw from a destructor)
+    // (its own buffers, streams and events: the engine's go with nb; OpenMM's context, current here, outlives them)
+    for (void* p : {(void*)posq, (void*)oidx, (void*)qf, (void*)flags, (void*)posqD, (void*)qd, (void*)bbox, (void*)extLimit}) if (p) cudaFree(p);
+    for (void* p : {(void*)ext, (void*)jumpFlag}) if (p) cudaFreeHost(p);
+    for (cudaStream_t s : {sCap, sDyn}) if (s) cudaStreamDestroy(s);
+    for (cudaEvent_t e : {evDyn, link.done, evHold}) if (e) cudaEventDestroy(e);
 }
 
 void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedForce& f) {
@@ -642,7 +657,8 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
         nb->beforePairs = [&](cudaStream_t s1) { nb->relist(posq, s1, beforeOut ? nullptr : flags, nullptr); release(s1); };
         if (capNow > 0) nb->overflow = flags;
     }
-    nb->forces(energy, st, true, parts);
+    try { nb->forces(energy, st, true, parts); }
+    catch (...) { nb->beforePairs = nullptr; nb->overflow = nullptr; throw; }   // (the lambdas hold this frame's locals)
     nb->beforePairs = nullptr; nb->overflow = nullptr;
     if (beforeOut) (*beforeOut)(st);
     if (waitOut) CK(cudaStreamWaitEvent(st, waitOut, 0));
@@ -722,7 +738,10 @@ void CalcOmmNonbondedKernel::rebuildChecked(ContextImpl& context, cudaStream_t s
         int a = 0; CK(cudaMemcpy(&a, nb->ovf, 4, cudaMemcpyDeviceToHost));
         const bool layout = (a >= 200000 && a < 300000) || (a >= 500000 && a < 600000);
         if (!layout) { rebuildNext = false; return; }
-        if (attempt == 2) nb->checkFlags("OpenMM plugin");   // (built again twice and still past: the message)
+        // (a position not a number past the layout: the instability said, not an engine built again for it)
+        { int z = 0; CK(cudaMemcpy(&z, nb->blown, 4, cudaMemcpyDeviceToHost)); if (z) nb->checkFlags("OpenMM plugin"); }
+        // (built again twice and still past: the message - growOnOverflow would clear the flag and loop)
+        if (attempt == 2) { nb->growOnOverflow = false; nb->checkFlags("OpenMM plugin"); }
         setup(context);   // (the engine for where the atoms are: its columns and slots counted from them)
     }
 }
@@ -734,6 +753,7 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
     ContextSelector selector(cu);   // (popped on an exception too)
     if (!nb) { setup(context); CK(cudaStreamCreateWithFlags(&sCap, cudaStreamNonBlocking)); }
     else if (nb->needSetup || exceptionsChanged) setup(context);   // (its layout outgrew the engine inside a graph, or new exception pairs: built again)
+    if (nb->prm.allPairs && !(parts & 1) && !listOnly) return 0;   // (all pairs has direct space only: nothing asked of it)
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     if (!force->globalNames.empty() && !parametersCurrent(context)) {
         cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs));
@@ -809,11 +829,13 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
         // (and with another omm force in the context, on OpenMM's stream: the two share the device's constants)
         if (shared->dynamicsOnly && (virtualSites || nb->sharedConsts)) {
             nb->nexcNow = nexcFree;
+            try {
             if (link.beforeOut) {   // (a barostat's move this step, as below - the sites move with their molecules)
                 if (parts != 3) throw OpenMMException("OmmNonbondedForce: a barostat's move on the device needs the force whole in the integration's force groups");
                 evaluate(st, rebuild, true, pos, corr, atomIndex, force, 0, false, parts, &link.beforeOut);
             } else
             evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);
+            } catch (...) { nb->nexcNow = -1; throw; }   // (the exceptions' count whole again for the next evaluation)
             nb->nexcNow = -1;
         } else if (shared->dynamicsOnly) {
             if (!sDyn) { CK(cudaStreamCreateWithFlags(&sDyn, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&evDyn, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&link.done, cudaEventDisableTiming)); }
@@ -823,11 +845,13 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
             else CK(cudaStreamWaitEvent(sDyn, evDyn, 0));   // (a graph's first step: the stream joins the capture here)
             if (!evHold) CK(cudaEventCreateWithFlags(&evHold, cudaEventDisableTiming));
             holdSt = nb->prm.allPairs ? nullptr : st;
+            try {
             if (link.beforeOut) {   // (a barostat's move this step: the energy with the forces, no overflow atoms - the list whole)
                 if (parts != 3) throw OpenMMException("OmmNonbondedForce: a barostat's move on the device needs the force whole in the integration's force groups");
                 evaluate(sDyn, rebuild, true, pos, corr, atomIndex, force, 0, true, parts, &link.beforeOut);
             } else
             evaluate(sDyn, rebuild, false, pos, corr, atomIndex, force, cap, true, parts);
+            } catch (...) { holdSt = nullptr; waitOut = nullptr; nb->nexcNow = -1; throw; }
             holdSt = nullptr; waitOut = nullptr;
             CK(cudaEventRecord(link.done, sDyn)); link.pending = true;
             nb->nexcNow = -1;
@@ -837,7 +861,8 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
         if (!g) {
             cudaGraph_t graph;
             CK(cudaStreamBeginCapture(sCap, cudaStreamCaptureModeThreadLocal));
-            evaluate(sCap, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);
+            try { evaluate(sCap, rebuild, false, pos, corr, atomIndex, force, cap, false, parts); }
+            catch (...) { cudaGraph_t gg = nullptr; cudaStreamEndCapture(sCap, &gg); if (gg) cudaGraphDestroy(gg); throw; }   // (the stream out of capture: else every later capture fails)
             CK(cudaStreamEndCapture(sCap, &graph)); CK(cudaGraphInstantiate(&g, graph, cudaGraphInstantiateFlagUseNodePriority)); CK(cudaGraphDestroy(graph));
         }
         CK(cudaGraphLaunch(g, st));
@@ -1021,6 +1046,9 @@ extern "C" OPENMM_EXPORT int ommNativeLoop(void* context, char* err, int errLen)
 }
 extern "C" OPENMM_EXPORT void registerKernelFactories() {
     using namespace OmmPlugin;
+    // (the engine keeps the caller's context around cuFFT's calls through these: nonbonded.cuh, KeepContext)
+    omm::ctxGet = [](void** c) { return (int)cuCtxGetCurrent((CUcontext*)c); };
+    omm::ctxSet = [](void* c) { return (int)cuCtxSetCurrent((CUcontext)c); };
     for (int i = 0; i < Platform::getNumPlatforms(); i++) {
         Platform& p = Platform::getPlatform(i);
         if (p.getName() == "CUDA") { p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmKernelFactory()); p.registerKernelFactory("IntegrateOmmLangevinMiddle", new OmmKernelFactory());

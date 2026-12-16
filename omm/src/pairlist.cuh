@@ -11,10 +11,10 @@
 // Measured on DHFR (numpy, omm/ref): 35% of the evaluated slots are real pairs, against 6-9% for 32x32 cluster
 // tiles in any ordering.
 //
-// Entries. entry = slot << 6 | code: code = (sx+2)*9 + (sy+1)*3 + (sz+1) names the periodic image of j that is near the
+// Entries. entry = slot << 7 | code: code = (sx+3)*15 + (sy+2)*3 + (sz+1) names the periodic image of j that is near the
 // group (j + sx a + sy b + sz c), found once at build, so the kernel adds instead of wrapping every pair (3 adds for 3
-// muls, 3 roundings and 3 FMAs on the pipe the kernel is bound by). (sx runs -2..2: in a triclinic box the image is
-// OpenMM's z-then-y-then-x reduction, whose x step can be two boxes from slots in the fractional cell.)
+// muls, 3 roundings and 3 FMAs on the pipe the kernel is bound by). (sx runs -3..3 and sy -2..2: in a triclinic box the image
+// is OpenMM's z-then-y-then-x reduction, whose x step can be three boxes and y step two from slots in the fractional cell.)
 //
 // Columns, slots and boxes are in fractional coordinates (f: r = f_x a + f_y b + f_z c; a rectangular box's are its
 // own scaled): a column is a range of (f_x, f_y), a slot's position is in the cell (each f in [0, 1)), and z - which
@@ -364,7 +364,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         if (l < nv) {
             const float4 p = cbuf[wl][(head + l) & 63]; ent = cent[wl][(head + l) & 63];
             const float hj = fabsf(p.w);
-            const unsigned s = (unsigned)ent >> 6;
+            const unsigned s = (unsigned)ent >> 7;
             const bool mayEx = __float_as_uint(p.w) >> 31;   // (the filter: a partner's group might be this one)
             const int4* eg = reinterpret_cast<const int4*>(exGroup + (size_t)s * EXG);
             int4 v0 = make_int4(-1, 0, -1, 0); if (mayEx) v0 = __ldg(eg);   // (asked for before the tests, read after them)
@@ -406,16 +406,19 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     auto pass = [&](const int k0, const unsigned s, float4 p, const unsigned long long bl, unsigned& sX, float4& pX, unsigned long long& bX) {
         sX = (unsigned)cN * GS + sub; pX = __ldg(brec + sX); bX = __ldg(exBloom + sX);
         cN = __ldg(candG + min(k0 + 2 * GPP + gq, nc - 1));
-        const float hj = p.w; bool in = false; int code = 22;   // (22: no shift)
+        const float hj = p.w; bool in = false; int code = 52;   // (52: no shift)
         if (k0 + gq < nc && hj >= 0.f) {
             if (!inner) {
             // j's image near the group, once (OpenMM's reduction, wrap3's, as integers: the image of j nearest the group's centre)
             float dx = p.x - c.x, dy = p.y - c.y, dz = p.z - c.z;
             const int sz = -(int)rintf(dz * PC.invL[2]); dz += sz * PC.L[2]; dy += sz * PC.cy; dx += sz * PC.cx;
             const int sy = -(int)rintf(dy * PC.invL[1]); dx += sy * PC.bx;
-            const int sx = -(int)rintf(dx * PC.invL[0]);
-            const float3 t = lattice(sx, sy, sz); p.x += t.x; p.y += t.y; p.z += t.z;
-            code = (sx + 2) * 9 + (sy + 1) * 3 + (sz + 1);
+            // (sx -3..3, sy -2..2: with c_y = L_y / 2 - a rhombic dodecahedron's - an atom drifted past its cell since the
+            // re-sort is two boxes away in y, three in x; six bits held -2..2 and -1..1, and such a pair took another image.
+            // Past these only an atom a half box past its cell: clamped, not written over the slot)
+            const int sx = max(-3, min(3, -(int)rintf(dx * PC.invL[0]))), syc = max(-2, min(2, sy)), szc = max(-1, min(1, sz));
+            const float3 t = lattice(sx, syc, szc); p.x += t.x; p.y += t.y; p.z += t.z;
+            code = (sx + 3) * 15 + (syc + 2) * 3 + (szc + 1);
             }
             // against the group's box (one test)
             const float bx_ = fmaxf(0.f, fabsf(p.x - c.x) - h.x), by_ = fmaxf(0.f, fabsf(p.y - c.y) - h.y), bz_ = fmaxf(0.f, fabsf(p.z - c.z) - h.z);
@@ -425,7 +428,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         if (in) {
             const int at = (head + fill + __popc(b & ((1u << l) - 1))) & 63;   // (a ring: nothing moves when a warp of them is taken)
             cbuf[wl][at] = make_float4(p.x, p.y, p.z, __uint_as_float(__float_as_uint(hj) | ((bl & gbit) ? 0x80000000u : 0u)));   // (the sign: the exception filter's bit)
-            cent[wl][at] = (int)(s << 6) | code;
+            cent[wl][at] = (int)(s << 7) | code;
         }
         fill += __popc(b);
         __syncwarp();
@@ -677,11 +680,11 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
             return;
         }
     }
-    __shared__ V shift[45];
+    __shared__ V shift[105];
     __shared__ V ip[4][GS]; __shared__ float2 il[4][GS]; __shared__ float ic6[4][GS]; __shared__ int icl[4][GS];
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
-    if (threadIdx.x < 45) {   // (an entry's image: sx a + sy b + sz c)
-        const int k = threadIdx.x; R tx, ty, tz; latticeT<R>(R(k / 9 - 2), R(k / 3 % 3 - 1), R(k % 3 - 1), tx, ty, tz);
+    for (int k = threadIdx.x; k < 105; k += blockDim.x) {   // (an entry's image: sx a + sy b + sz c)
+        R tx, ty, tz; latticeT<R>(R(k / 15 - 3), R(k / 3 % 5 - 2), R(k % 3 - 1), tx, ty, tz);
         shift[k] = V4<R>::make(tx, ty, tz, R(0));
     }
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, g = w / nchunk, c0 = (w % nchunk) * chunk;
@@ -692,7 +695,7 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
     int k = c0 + l, len = 0, ent = 0, gov = 0; unsigned exn = 0u;
     if (g < ngroups) { len = min(llen[g], c0 + chunk); gov = govf ? govf[g] : 0; if (k < PC.lcap) { ent = __ldg(L_ + k); exn = __ldg(E_ + k); } }
     if (k >= len || gov) { ent = 0; exn = 0u; }
-    V pjn = ldgV(spos + (ent >> 6)); float2 ljn = __ldg(slj + (ent >> 6)); float cjn = LJP ? __ldg(sc6 + (ent >> 6)) : 0.f; int cln = TAB ? __ldg(scls + (ent >> 6)) : 0;
+    V pjn = ldgV(spos + (ent >> 7)); float2 ljn = __ldg(slj + (ent >> 7)); float cjn = LJP ? __ldg(sc6 + (ent >> 7)) : 0.f; int cln = TAB ? __ldg(scls + (ent >> 7)) : 0;
     if (g < ngroups && l < GS) {
         V p = spos[g * GS + l]; p.w *= C.k_coul; float2 q = slj[g * GS + l];
         if (__float_as_uint(q.x) >> 31) { p.w = R(0); q.y = 0.f; }      // an overflow atom: its pairs are overflowForces'
@@ -724,9 +727,9 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
     // the next entry's j is loaded before this one is computed (the kernel waited on these gathers: long-scoreboard
     // stalls first, with a third of the warps resident on DHFR)
     for (; k < len; k += 32) {
-        const int sj = ent >> 6; const V sh = shift[ent & 63];
+        const int sj = ent >> 7; const V sh = shift[ent & 127];
         V pj = pjn; float2 lj = ljn; float cj = cjn; const unsigned ex = exn; int cl = cln;
-        if (k + 32 < len) { ent = __ldg(L_ + k + 32); exn = __ldg(E_ + k + 32); pjn = ldgV(spos + (ent >> 6)); ljn = __ldg(slj + (ent >> 6)); if (LJP) cjn = __ldg(sc6 + (ent >> 6)); if (TAB) cln = __ldg(scls + (ent >> 6)); }
+        if (k + 32 < len) { ent = __ldg(L_ + k + 32); exn = __ldg(E_ + k + 32); pjn = ldgV(spos + (ent >> 7)); ljn = __ldg(slj + (ent >> 7)); if (LJP) cjn = __ldg(sc6 + (ent >> 7)); if (TAB) cln = __ldg(scls + (ent >> 7)); }
         pj.x += sh.x; pj.y += sh.y; pj.z += sh.z;          // j's image near the group
         if (__float_as_uint(lj.x) >> 31) { pj.w = R(0); lj.y = 0.f; cj = 0.f; cl = 0; }   // an overflow atom: its pairs are overflowForces'
         R gx = 0, gy = 0, gz = 0;

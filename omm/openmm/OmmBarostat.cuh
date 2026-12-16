@@ -139,6 +139,9 @@ __global__ void ommBaroTrial(int n, const P* __restrict__ pos, const float4* __r
     if (need > 1.f) { S->tight = 1; atomicMax(&S->over, __float_as_uint(need)); }
     if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
     x += cx * sx; y += cy * sy; z += cz * sz;
+    // (a position not finite - a blown run, its loop's state NaN - is not given to the engine: the mesh's spread indexes
+    // by it, and wrote outside the grid; the run fails at its next check)
+    if (!(fabs(x) < 1e6 && fabs(y) < 1e6 && fabs(z) < 1e6)) x = y = z = 0;
     float4 o = out[a]; o.x = (float)x; o.y = (float)y; o.z = (float)z; out[a] = o;
     if (outD) { double4 d = outD[a]; d.x = x; d.y = y; d.z = z; outD[a] = d; }
 }
@@ -159,7 +162,8 @@ __global__ void ommBaroDecide(OmmBaroState* S, const double* energy, const doubl
         if (S->kind == 3)   // (the flexible barostat's: N - 2 molecules' worth, and the box's own measure)
             w = (S->eNew - S->eOld) + S->eVol * (1 / newV - 1 / V) + S->pressure[0] * S->dV - (S->nMol - 2) * S->kT * log(newV / V)
                 - S->kT * log((S->trial[0] * S->trial[0] * S->trial[1]) / (S->old[0] * S->old[0] * S->old[1]));
-        acc = !(w > 0 && ommBaroUniform(S->seed, S->count, 1u) > exp(-w / S->kT));
+        // (a NaN energy or a box with no volume is never taken: OpenMM's test, w > 0 && ..., would take it)
+        acc = isfinite(w) && newV > 0 && !(w > 0 && ommBaroUniform(S->seed, S->count, 1u) > exp(-w / S->kT));
         S->tried[ax]++; S->nTried++; if (acc) { S->accepted[ax]++; S->nAccepted++; }
         if (S->tried[ax] >= 10) {   // (OpenMM's adaptation)
             if (S->accepted[ax] < 0.25 * S->tried[ax]) { S->volScale[ax] /= 1.1; S->tried[ax] = S->accepted[ax] = 0; }
@@ -191,9 +195,10 @@ __global__ void ommBaroIC(const OmmBaroState* S, omm::IntegratorConsts* ic) {
 }
 
 class OmmApplyMonteCarloBarostatKernel : public CommonApplyMonteCarloBarostatKernel {
+    OmmCtxGuard ctxGuard;   // (first: destroyed last)
 public:
     OmmApplyMonteCarloBarostatKernel(std::string name, const Platform& platform, CudaContext& cu) : CommonApplyMonteCarloBarostatKernel(name, platform, cu), cu(cu) {}
-    ~OmmApplyMonteCarloBarostatKernel() { for (void* p : {(void*)molOf, (void*)centre, (void*)invCount, savedForce}) if (p) cudaFree(p); }
+    ~OmmApplyMonteCarloBarostatKernel() { ctxGuard.enter(cu); for (void* p : {(void*)molOf, (void*)centre, (void*)invCount, savedForce}) if (p) cudaFree(p); }
     void initialize(const System& system, const Force& barostat, int components, bool rigidMolecules) override {
         CommonApplyMonteCarloBarostatKernel::initialize(system, barostat, components, rigidMolecules);
         rigid = ommSharedOf(cu).baroRigid = rigidMolecules; comps = components;
@@ -201,7 +206,7 @@ public:
     // (the forces saved and put back beside the coordinates: OmmShared, OmmForce.cu)
     void saveCoordinates(ContextImpl& context) override {
         CommonApplyMonteCarloBarostatKernel::saveCoordinates(context); savedOrder = cu.getAtomIndex();
-        cu.setAsCurrent();
+        ContextSelector selector(cu);   // (popped on return and on an exception)
         const size_t bytes = 3 * (size_t)cu.getPaddedNumAtoms() * sizeof(long long);
         if (bytes != savedBytes) { if (savedForce) CK(cudaFree(savedForce)); CK(cudaMalloc(&savedForce, bytes)); savedBytes = bytes; }
         CK(cudaMemcpyAsync(savedForce, (const void*)cu.getLongForceBuffer().getDevicePointer(), bytes, cudaMemcpyDeviceToDevice, (cudaStream_t)cu.getCurrentStream()));
@@ -209,7 +214,7 @@ public:
     }
     void restoreCoordinates(ContextImpl& context) override {
         CommonApplyMonteCarloBarostatKernel::restoreCoordinates(context);
-        cu.setAsCurrent();
+        ContextSelector selector(cu);   // (popped on return and on an exception)
         if (cu.getAtomIndex() != savedOrder) cu.setAtomIndex(savedOrder);   // (setting the trial's box may have reordered the atoms)
         if (savedForce) CK(cudaMemcpyAsync((void*)cu.getLongForceBuffer().getDevicePointer(), savedForce, savedBytes, cudaMemcpyDeviceToDevice, (cudaStream_t)cu.getCurrentStream()));
         ommSharedOf(cu).baroRejected = true;
@@ -226,7 +231,7 @@ public:
         // (the first call through OpenMM's own at scale 1 - a no-op move that sets up what its other methods share - and
         // a barostat that also shears the box, OpenMM's throughout)
         if (!molOf || comps == 6) { CommonApplyMonteCarloBarostatKernel::scaleCoordinates(context, comps == 6 ? sx : 1, comps == 6 ? sy : 1, comps == 6 ? sz : 1); if (comps == 6) return; setup(context); }
-        cu.setAsCurrent();
+        ContextSelector selector(cu);   // (popped on return and on an exception)
         cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
         const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
         const int G = (n + 255) / 256;

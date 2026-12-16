@@ -21,10 +21,12 @@
 namespace OmmPlugin {
 
 class OmmCalcCustomGBKernel : public CalcCustomGBForceKernel {
+    OmmCtxGuard ctxGuard;   // (first: destroyed last)
 public:
     OmmCalcCustomGBKernel(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context)
         : CalcCustomGBForceKernel(name, platform), cu(cu), context(context) {}
     ~OmmCalcCustomGBKernel() {
+        ctxGuard.enter(cu);
         for (void* p : bufs) cudaFree(p);
     }
     // (why not omm's - for the note at the context's start; empty: omm's)
@@ -48,7 +50,7 @@ public:
     void initialize(const System& sys, const CustomGBForce& f) override {
         const std::string why = unsupported(f, cu);
         if (!why.empty()) { fallback(sys, f, why.c_str()); return; }
-        cu.setAsCurrent();
+        ContextSelector selector(cu);
         n = sys.getNumParticles(); npar = f.getNumPerParticleParameters(); nval = f.getNumComputedValues(); ng = f.getNumGlobalParameters();
         cutoff = f.getNonbondedMethod() == CustomGBForce::CutoffNonPeriodic; rc = f.getCutoffDistance();
         // tabulated functions: OpenMM's placeholders for the parser, their coefficients on the device, macros naming them
@@ -123,7 +125,7 @@ public:
     }
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override {
         if (inner) return inner->execute(context, includeForces, includeEnergy);
-        cu.setAsCurrent();
+        ContextSelector selector(cu);
         const CUstream st = cu.getCurrentStream();
         // (the globals uploaded when they change - outside a graph's capture: a change inside one is refused below)
         bool changed = false; for (int k = 0; k < ng; k++) { const float v = (float)context.getParameter(gname[k]); if (!(v == hgl[k])) { hgl[k] = v; changed = true; } }
@@ -156,7 +158,7 @@ public:
     void copyParametersToContext(ContextImpl& context, const CustomGBForce& f) override {
         if (inner) { inner->copyParametersToContext(context, f); return; }
         if (f.getNumParticles() != n) throw OpenMMException("OmmCustomGB: updateParametersInContext: the number of particles changed");
-        cu.setAsCurrent(); copyParameters(f);
+        ContextSelector selector(cu); copyParameters(f);
     }
 private:
     CudaContext& cu; ContextImpl& context;
@@ -363,7 +365,7 @@ private:
     std::unique_ptr<CalcGBSAOBCForceKernel> own; std::unique_ptr<OmmCalcCustomGBKernel> gb; std::unique_ptr<CustomGBForce> custom;
     static std::unique_ptr<CustomGBForce> asCustom(const GBSAOBCForce& f) {
         auto c = std::make_unique<CustomGBForce>();
-        char b[512]; const double pre = 138.935456 * (1 / f.getSoluteDielectric() - 1 / f.getSolventDielectric());
+        char b[512]; const double pre = 138.93545764438198 * (1 / f.getSoluteDielectric() - 1 / f.getSolventDielectric());
         c->addPerParticleParameter("q"); c->addPerParticleParameter("radius"); c->addPerParticleParameter("scale");
         c->addComputedValue("I", "step(r+sr2-or1)*0.5*(1/L-1/U+0.25*(1/U^2-1/L^2)*(r-sr2*sr2/r)+0.5*log(L/U)/r+C);"
                                  "U=r+sr2; C=2*(1/or1-1/L)*step(sr2-r-or1); L=max(or1, D); D=abs(r-sr2); sr2 = scale2*or2;"
