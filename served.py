@@ -15,6 +15,7 @@ TOL_RMS / TOL_MAX angstroms. A fold that carried state reads angstroms; one that
 """
 import math
 import os
+import shlex
 import shutil
 import subprocess
 import time
@@ -139,3 +140,65 @@ def served(port, server, cases, tmp):
                 proc.kill()
         log.close()
     return problems
+
+
+def batched(port, command, cases, tmp):
+    """The same cases as ONE --batch (the shared standalone's, cpp/featurise/standalone.cpp servedBatch): every line
+    featurised while the ones before it fold on one resident process, each held to its own cold fold as served() holds
+    a served one - plus a line that cannot be read, which must be reported by its line number and skipped, the rest
+    folding and the batch exiting 1.
+      command  the standalone and the flags every line shares ([.../cf-af3, --model=boltz2, ...])
+      cases    [(name, the line's flags (its input's and its own settings), the cold fold's PDB)]"""
+    root = os.path.join(tmp, f"batch-{port}-{len(cases)}-{cases[0][0]}")
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    problems, lines = [], []
+    for name, flags, cold in cases:
+        if not os.path.exists(cold):
+            return [f"{name}: no cold fold at {cold} (run the folds arm first)"]
+        lines.append(" ".join([os.path.join(root, name + ".pdb"), *(shlex.quote(f) for f in flags)]))
+    broken = len(lines) // 2 + 1                         # (its line number in the file, counted from 1)
+    lines.insert(broken - 1, f"{os.path.join(root, 'unreadable.pdb')} --job={os.path.join(root, 'no-such-job.json')}")
+    with open(os.path.join(root, "lines.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    p = subprocess.run([*command, f"--batch={os.path.join(root, 'lines.txt')}"], cwd=REPO, capture_output=True, text=True)
+    said = p.stdout + p.stderr
+    if p.returncode != 1:
+        problems.append(f"the batch exited {p.returncode}, not 1 (one line cannot be read): {said.strip()[-400:]}")
+    if f"Error (line {broken}, " not in said:
+        problems.append(f"the unreadable line {broken} was not reported by its number: {said.strip()[-400:]}")
+    for name, _, cold in cases:
+        out = os.path.join(root, name + ".pdb")
+        if not os.path.exists(out):
+            problems.append(f"{name} (batched): no fold")
+            print(f"  batched {name:24s} FAILED", flush=True)
+            continue
+        got = compare(cold, out)
+        if isinstance(got, str):
+            problems.append(f"{name} (batched): {got}")
+            print(f"  batched {name:24s} {got}", flush=True)
+            continue
+        rms, top = got
+        ok = rms <= TOL_RMS and top <= TOL_MAX
+        print(f"  batched {name:24s} against its cold fold: rms {rms:.4f} A  max {top:.3f} A  " + ("ok" if ok else "MOVED"),
+              flush=True)
+        if not ok:
+            problems.append(f"{name} (batched): rms {rms:.3f} A, max {top:.2f} A from its cold fold")
+    return problems
+
+
+def batch_arm(port, cases, tmp, shared=()):
+    """A gate's `batch` arm: its fold cases [(name, flags, cold PDB)] as one --batch a model (--model is the command's),
+    each held to its cold fold (batched above). Prints and returns the number of problems."""
+    by_model = {}
+    for name, flags, cold in cases:
+        model = next((f for f in flags if f.startswith("--model=")), None)
+        by_model.setdefault(model, []).append((name, [f for f in flags if not f.startswith("--model=")], cold))
+    problems = []
+    for model, group in by_model.items():
+        print(f"batched on one {model[8:] if model else port} process:", flush=True)
+        problems += batched(port, [os.path.join(REPO, f"cf-{port}"), *([model] if model else []), *shared], group, tmp)
+    for p in problems:
+        print(f"{'batch':24s} FAILED: {p}", flush=True)
+    print(f"{'batch':24s} " + ("ok" if not problems else f"{len(problems)} problem(s)"), flush=True)
+    return len(problems)

@@ -116,7 +116,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--save-plm-embeddings` | | save [per-residue ESM-C states](../plm/README.md#during-folding) for a single local job |
 | `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--batch` or `--frames` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
-| `--batch=<file>` | | every line of `<file>` (`<out> <input flags>`, quoted as a shell would) in one process: the weights load once, every fold after the first is warm, and each line is featurised while the ones before it fold. A line may set its own `--seed`, `--steps`, `--passes` and sampler flags (`fold_s1.cif --job=x.json --seed=1`); the command's input flags apply to every line, its `--seed`/`--steps` to every line that does not set its own. Each output is byte-identical to folding that line alone. A line that cannot be featurised is reported and skipped, and the batch exits 1 |
+| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--steps`, `--passes`, `--defaults`, `--msa-draw`, sampler flags, `--inputs-window`, `--frames` and the inference options below. Each output is byte-identical to folding that line alone |
 
 Advanced options:
 
@@ -132,8 +132,8 @@ Advanced options:
 ### Inference options
 
 The draw and output flags work for a single fold on one GPU or across `--gpus=N`.
-On one GPU, a resident server accepts them per request. For `--batch`, set them on
-the command line for the entire batch.
+On one GPU, a resident server accepts them per request, and a `--batch` line may set
+its own.
 
 The draws use the fold's `--seed`. Probabilities range from 0 to 1, so `--lm-mask-rate=0.1`
 masks each residue with a 10% probability. An `--oracle` check fixes the draws and

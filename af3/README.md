@@ -105,6 +105,7 @@ The default is none (single sequence).
 | `--msa-server=<url>` | another MMseqs2 server (your own) for `--search` and `--search-templates`, in place of https://api.colabfold.com |
 | `--a3m=<a.a3m>[,<b.a3m>]` | one alignment per protein chain |
 | `--paired-a3m=<...>` | a complex's paired rows |
+| `--pair-by=species\|taxid` | pair one `--a3m` a chain by organism, as AlphaFold-Multimer does (cf-af2's README) |
 | `--max-msa=1024` | the rows a trunk pass reads, drawn afresh each pass; the default and the limit are 1024 (AlphaFold 3's `num_msa`), 1280 for OpenDDE and 16384 for Boltz-2. Chai-1, Protenix-2 and Mol-1 can read their whole alignment unless this is below 1024 |
 
 ### Templates
@@ -188,16 +189,15 @@ than fetched. Folds are byte-identical either way.
 
 ### Many folds
 
-- `--batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`, quoted as a shell would; the command's
-  own input and fold flags apply to every line) in one process. The weights load once, every fold after the first is
-  warm, and each line is featurised while the ones before it fold - three folds in 2.4 s where three commands take
-  4.4. Each input's outputs are byte-identical to folding it alone.
-- `--serve=<dir> [--model=<model>]` stays up with that model's weights on the device (stop it with Ctrl-C). Each
-  `./cf-af3 --server=<dir> --job=... --out=...` then hands its input to the server, waits, and exits with the
-  server's status - 6MRR in 0.46-0.52 s a command, against ~1.5 s starting both each time. A served job may set
-  `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--defaults`, `--af3-defaults`, `--msa-draw`, `--recycle-tolerance`,
-  `--save-*`, `--chai-second-order`, `--motif` and `--frames`; any other flag, another model or precision, or a
-  server that is not running is refused. The outputs are byte-identical either way.
+`--batch`, `--serve` and `--server` work as for every port ([Many folds](../README.md#many-folds)).
+
+- `--batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags> [its own settings]`) in one process -
+  three folds in 1.0 s where three commands take 2.4. A line that fails is reported and skipped, and the batch exits 1.
+- `--serve=<dir> [--model=<model>]` stays up with that model's weights on the device (stop it with Ctrl-C);
+  `./cf-af3 --server=<dir> --job=... --out=...` folds 6MRR on it in about 0.2 s a command.
+- A batch line or a served job may set `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--sigma-max`,
+  `--defaults`, `--af3-defaults`, `--msa-draw`, `--recycle-tolerance`, `--save-*`, `--chai-second-order`, `--motif`
+  and `--frames`. The outputs are byte-identical to folding each input alone.
 - One exception, for both: later folds in a process count about 1 GB less room than the first. An input just under the
   size at which the memory-saving paths take over may therefore take them, and differ by their rounding. One near
   the card's limit may be refused though it folds alone.

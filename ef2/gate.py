@@ -11,6 +11,8 @@
              The data directories are gitignored and built by hand (export_input.mjs + oracle.py).
   served   - the fold cases again on one resident server, as the worker runs it (served.py), each held to
              its own cold fold: what a fresh process cannot see (state one job leaves the next).
+  batch    - the fold cases again as one --batch, with a line that cannot be read among them: each held to its
+             own cold fold, the broken line reported by its number and skipped, the batch exiting 1 (served.py).
 
     python3 ef2/gate.py                 # both arms against the baseline
     python3 ef2/gate.py --write         # re-record the fold baseline
@@ -149,6 +151,13 @@ def run_oracle(data, fast):
     return got, None
 
 
+def batch_arm():
+    """The fold cases again as one --batch (served.py batched), each held to its own cold fold above."""
+    sys.path.insert(0, os.path.dirname(HERE))
+    from served import batch_arm as arm
+    return arm("ef2", [(c[0], c[1], os.path.join(TMP, c[0] + ".pdb")) for c in fold_cases()], TMP)
+
+
 def served_arm():
     """The fold cases again on one resident ef2-fast-600m server, as python/localfold/worker.py runs it (the default path, the
     --warm=96,800 warm-up), each held to its own cold fold above (served.py). Not the two-rank case: the worker
@@ -218,6 +227,8 @@ def main():
                       + f"  (bound {ORACLE_BOUND[arm]:.0e})  {'ok' if ok else 'FAILED'}", flush=True)
     if not only or "served" in only:
         failed += served_arm()
+    if not only or "batch" in only:
+        failed += batch_arm()
     if write:
         json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
         print(f"wrote {BASELINE}")

@@ -107,7 +107,7 @@ __global__ void contactsK(const float* logits, const int* contactBins, float* ou
 // default here (sampler.cuh). Its MSA depth 1024 and 10% column mask (msa.cuh, each pass its own row draw) and its
 // lm_dropout 0.3 (trunk.cuh, EF2_FOLD_LM_DROPOUT) are this port's defaults
 constexpr int RUN_DEFAULT_PASSES = 21;
-static int foldInput(const Opts& o, bool warm) {
+static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   const std::string& oracle = o.oracle; const std::string& out = o.out;   // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
   uint64_t seed = o.seedGiven || !M.has("job.seed") ? o.seed : (uint64_t)M.meta("job.seed");
   // a bundle that states its sampler (the released models: tools/export_esmfold2_trunk.py) is sampled with its
@@ -165,19 +165,31 @@ static int foldInput(const Opts& o, bool warm) {
   // The idle tower's bytes are room the fold may have. Held as codes (6.35 GB of ESM-C 6B) it is read by nothing once the
   // language model has run, so where the fast bf16 trunk's footprint (6x the f32 pair: ef2Pair16) misses the room by less
   // than that, the fold counts them and the tower leaves the card after the language model (read back at the next fold's
-  // start, as a tower parked for want of room is). Hopper alone: the footprint was measured there
+  // start, as a tower parked for want of room is). The 6x footprint was measured on Hopper.
+  size_t copyAllowance = size_t(-1);
   bool towerLent = false;
   size_t towerBytes = 0;
   for (auto& sg : M.segs) towerBytes += sg.residentBytes;
-  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && hopperKernels()) {
-    // (a tower the last fold parked comes back before the language model: the room as it will be with it on the card,
-    //  so a served job judges its paths as the same fold run alone does)
-    size_t own = shortPairRoomHere();
-    if (M.residentParked()) { own = own > towerBytes ? own - towerBytes : 0; SHORT_PAIR_OWN = std::max<size_t>(own, 1); }
-    const double want = 6.0 * T * T * e.pair * 4;
-    if (want > (double)own && want <= (double)(own + towerBytes)) {
-      SHORT_PAIR_OWN = own + towerBytes; towerLent = true;
-      say("the tower's %.2f GB counted as room: it leaves the card after the language model\n", towerBytes / 1e9);
+  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && FAST && e.pair == 256) {
+    const bool hopper = hopperKernels();
+    const size_t live = shortPairRoomHere();
+    const size_t missing = M.residentParked() ? towerBytes : 0;
+    const size_t own = live > missing ? live - missing : 0;
+    // A parked tower is already included in live. Only lend memory that can
+    // actually be released before the trunk, even if another process grew.
+    const size_t reclaimable = live + (towerBytes - missing) + TOWER_W8_BYTES;
+    const size_t cold = residentLimit ? residentLimit : own;
+    const double want = (hopper ? 6.0 : SHORT_PAIR_TIMES) * T * T * e.pair * 4;
+    const bool lend = hopper && want > cold && want <= cold + towerBytes;
+    if (residentLimit || lend) {
+      const size_t limit = cold + (lend ? towerBytes : 0);
+      SHORT_PAIR_OWN = std::max<size_t>(1, std::min(limit, reclaimable));
+      if (want <= SHORT_PAIR_OWN) {
+        towerLent = want > own;
+        // The LM may recreate projections released by the preceding fold.
+        if (!towerLent) copyAllowance = own - (size_t)want + TOWER_W8_BYTES;
+      }
+      if (proc().mem) fprintf(stderr, "  memory room for the ordinary paths %.2f GB (resident limit)\n", SHORT_PAIR_OWN / 1e9);
     }
   }
   // ONE card short of room for a released model's pairs whole (z, z_init and the injection f32: 93 GB at 5,500 tokens)
@@ -276,10 +288,13 @@ static int foldInput(const Opts& o, bool warm) {
   // (never in the warm-up: it runs while the tower is still being copied up, and freeing the copy under the upload
   // killed the process - "cannot put a model.bin on the device" - whenever room was short and the upload slow)
   // (several GPUs fold once and always give it back: 23,000 tokens on 8 x 80 GB ran out 0.13 GB short with it held)
-  if (towerCodes && !warm && (split || towerLent || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
+  if (!warm && (towerCodes || !TOWER_W8_MEM.empty()) &&
+      (split || towerLent || TOWER_W8_BYTES > copyAllowance || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
     releaseScratch({ "tower.", "esmc." });
     if (!streamZ) releaseScratch({ "shim." });     // (a streamed z_init reads shim.tokens later)
-    say("tower parked off the device: %.2f GB\n", M.parkResident() / 1e9);
+    // Rebuild the FP8 projections on demand, keeping the precision decision across served jobs.
+    if (!TOWER_W8_MEM.empty()) dropTowerCopies(towerW8Cache());
+    if (towerCodes) say("tower parked off the device: %.2f GB\n", M.parkResident() / 1e9);
   }
   // the language model's pair is read once a pass, to seed the injection: on a card without room beside it for the
   // trunk's three pairs it waits in pinned host memory and is copied in each pass (four 3.1 GB pairs at 1,750 tokens
@@ -752,6 +767,9 @@ static int foldMain(int argc, char** argv) {
     // takes them: --out, --seed, --steps, --passes, the sampler's, --frames, --inputs-window, --profile, and the
     // precision where it is the server's, each job from the server's own. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this
     // loop had no else, and a flag it did not know folded as though it were not there
+    // Measure before any job can park the tower. Temporary savings must not
+    // move the following fold across the shortPair precision threshold.
+    const size_t residentRoom = shortPairRoomHere();
     const int window0 = INPUTS_HALF_WINDOW; const std::string draw0 = EF2_MSA_DRAW;
     serveJobs(serveDir, "ef2", [&](const std::string& input, const std::vector<std::string>& flags) {
       Opts j = o; j.dir = input; j.out = "fold.pdb"; FRAMES_DIR.clear(); INPUTS_HALF_WINDOW = window0; EF2_MSA_DRAW = draw0;
@@ -790,7 +808,10 @@ static int foldMain(int argc, char** argv) {
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
       M.load(input);
-      int code = foldInput(j, false);
+      size_t inputBytes = 0;
+      for (size_t i = seg; i < M.segs.size(); ++i) inputBytes += M.segs[i].deviceBytes;
+      const size_t limit = residentRoom > inputBytes ? residentRoom - inputBytes : 1;
+      int code = foldInput(j, false, limit);
       CK(cudaStreamSynchronize(STREAM));
       forgetEntries(M.unload(seg));
       return code;

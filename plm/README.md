@@ -10,8 +10,8 @@ The ESM-C and ESM2 towers run inside `cf-ef2` and `cf-af3` respectively, or on t
 - `esmcTower(e, ids, seq, onState)` runs ESM-C over the rows and hands every hidden state - the embedding, each
   block's, the last after the final LayerNorm - to `onState`; attention stays within a chain (`seq`). Its weights are
   the bundle entries named `c/...`; its float32 building blocks are ef2's `ops.cuh`.
-- `esm2::` runs ESM2 3B one chain at a time as `[BOS, residues, EOS]` and keeps the last state, as af3-any-model's
-  `alphafold3/model/esm.py` does. Its weights are the entries named `e/...`; its kernels are af3's.
+- `esm2::embedChain` processes one chain at a time as `[BOS, residues, EOS]` and can expose intermediate states to `cf-plm`.
+  Chai-1 uses the final state, as in af3-any-model's `alphafold3/model/esm.py`. The weights are the entries named `e/...` and the kernels are af3's.
 
 Both are held to their references through the models that read them: ESM-C stage by stage in ESMFold2's oracle
 checks ([dev/ef2.md](../dev/ef2.md), "Exactness"), ESM2 within 1.0e-2 of the float32 model ([dev/af3.md](../dev/af3.md),
@@ -29,6 +29,7 @@ Build with `bash build.sh plm`. Chains are protein, uppercase, standard residues
 ./cf-plm --model=esmc-600m --sequence="$SEQ" --out=example     # one chain
 ./cf-plm --model=esmc-600m --fasta=chains.fa --out=example      # any number, the weights loaded once
 ./cf-plm --model=esmc-6b --fasta=chains.fa --layer=40 --out=mid # a middle layer, the blocks past it not run
+./cf-plm --model=esmc-600m --fasta=chains.fa --layer=0,12,-1 --out=states
 ```
 
 Use `esmc-300m` (960 channels, 30 blocks), `esmc-600m` (1152, 36), `esmc-6b` (2560, 80) or `esm2-3b` (2560, 36).
@@ -47,6 +48,10 @@ are the raw residual stream, numbered as the `esm` package's `hidden_states[K]` 
 past K is run: 200 chains of 100-600 residues on an A100 take 4.9 s at `esmc-6b --layer=18` against 14.9 s at the
 last, and 5.9 s against 10.2 s for `esm2-3b` (weight loading included). On ESM-C 600M's float32 weights every layer
 matches `esm`'s `hidden_states[K]` to 1.4e-6; ESM2's intermediate layers are not checked against a reference.
+
+For ESM-C and ESM2, a comma-separated list runs once through the deepest requested layer. Indices must be distinct after resolving negative values.
+The last example writes `states_layer_K_embeddings.npy` for K = 0, 12 and 36, with shared FASTA offsets and IDs.
+With `--graph`, each additional layer needs a device copy of the current record's residue rows.
 
 Weights are af3-any-model's int8 towers, fetched into `~/.cache/localfold` or `--weights-dir=DIR`, or loaded
 directly with `--weights=DIR`. The ESM-C models are the ones ESMFold2 reads: at 300M and 600M biohub's

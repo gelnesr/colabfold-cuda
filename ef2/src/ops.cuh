@@ -236,7 +236,7 @@ layerNormDualRegK(const float* __restrict__ x, float* __restrict__ y1, TY2* __re
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
   const float* xr = x + row * C;
-  float* yr1 = y1 + row * C;
+  float* yr1 = y1 ? y1 + row * C : nullptr;
   TY2* yr2 = y2 + row * C;
   float xv[MAX_K];
   float s = 0;
@@ -262,9 +262,8 @@ layerNormDualRegK(const float* __restrict__ x, float* __restrict__ y1, TY2* __re
   for (int k = 0; k < MAX_K; ++k) {
     int c = k * 32 + lane;
     float n = (xv[k] - mean) * inv;
-    float n1 = n * __ldg(scale1 + c) + __ldg(offset1 + c);
+    if (yr1) yr1[c] = n * __ldg(scale1 + c) + __ldg(offset1 + c);
     float n2 = n * __ldg(scale2 + c) + __ldg(offset2 + c);
-    yr1[c] = n1;
     if constexpr (std::is_same_v<TY2, half>) yr2[c] = __float2half(n2);
     else yr2[c] = n2;
   }
@@ -336,7 +335,7 @@ __global__ void __launch_bounds__(128) layerNormDualWideK(const float* __restric
   constexpr int C = V * 512;
   float v[V][4], mean, inv;
   layerNormWideRow<V>(x + (size_t)blockIdx.x * C, v, mean, inv, eps, red);
-  float* yr1 = y1 + (size_t)blockIdx.x * C;
+  float* yr1 = y1 ? y1 + (size_t)blockIdx.x * C : nullptr;
   TY2* yr2 = y2 + (size_t)blockIdx.x * C;
   #pragma unroll
   for (int k = 0; k < V; ++k) {
@@ -345,10 +344,10 @@ __global__ void __launch_bounds__(128) layerNormDualWideK(const float* __restric
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const float n = (v[k][j] - mean) * inv;
-      a[j] = n * __ldg(scale1 + c + j) + __ldg(offset1 + c + j);
+      if (yr1) a[j] = n * __ldg(scale1 + c + j) + __ldg(offset1 + c + j);
       b[j] = n * __ldg(scale2 + c + j) + __ldg(offset2 + c + j);
     }
-    layerNormWideStore(yr1, c, a[0], a[1], a[2], a[3]);
+    if (yr1) layerNormWideStore(yr1, c, a[0], a[1], a[2], a[3]);
     layerNormWideStore(yr2, c, b[0], b[1], b[2], b[3]);
   }
 }
@@ -404,8 +403,8 @@ inline void layerNormDual(const float* x, float* y1, TY2* y2, size_t rows, int C
     layerNormDualRegK<36, TY2><<<g, 256, 0, STREAM>>>(x, y1, y2, rows, scale1, offset1, scale2, offset2, eps);
     return;
   }
-  if (rows && rows <= 2147483647u && scale1 && offset1 && scale2 && offset2 &&
-      layerNormWideV(C, x, C, y1, C, 4) && layerNormWideV(C, x, C, y2, C, sizeof(TY2))) {
+  if (rows && rows <= 2147483647u && scale2 && offset2 && layerNormWideV(C, x, C, y2, C, sizeof(TY2)) &&
+      (!y1 || (scale1 && offset1 && layerNormWideV(C, x, C, y1, C, 4)))) {
     switch (C / 512) {
       case 3:  layerNormDualWideK<3,  TY2><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, y2, scale1, offset1, scale2, offset2, eps); return;
       case 4:  layerNormDualWideK<4,  TY2><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, y2, scale1, offset1, scale2, offset2, eps); return;
@@ -415,7 +414,7 @@ inline void layerNormDual(const float* x, float* y1, TY2* y2, size_t rows, int C
       case 10: layerNormDualWideK<10, TY2><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, y2, scale1, offset1, scale2, offset2, eps); return;
     }
   }
-  layerNorm<float>(x, y1, rows, C, scale1, offset1, eps);
+  if (y1) layerNorm<float>(x, y1, rows, C, scale1, offset1, eps);
   layerNorm<TY2>(x, y2, rows, C, scale2, offset2, eps);
 }
 __device__ __forceinline__ float siluF(float x) { return x / (1.f + expf(-x)); }

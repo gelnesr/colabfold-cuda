@@ -5,7 +5,7 @@
 //               q, k = RoPE(q, k)                           head 64, base 10000, split halves, position = row
 //               x = x + attn(q, k, v) @ attn_out + b
 //               x = x + gelu(LN(x; ffn_norm) @ fc1 + b) @ fc2 + b      (exact gelu, no residual scale)
-//   out = LN(x; final_norm), the LAST state only, one chain at a time as [BOS, residues, EOS], BOS/EOS stripped
+//   out = LN(x; final_norm), one chain at a time as [BOS, residues, EOS], BOS/EOS stripped
 //
 // The weights are af3-any-model's own lm/esm2.bin.zst, read as published (common.cuh's blob reader): its matrices
 // [in, out] int8 with a float32 scale per output channel, kept RESIDENT as their codes (2.7 GB, not 11) and each
@@ -254,7 +254,9 @@ inline const float* qkvBias(int layer, int C) {
 
 // one chain: ids [n] (its residues, ESM2's alphabet) -> out [n, C], the last state after the final LayerNorm - or, with
 // state in 0..layers-1, the residual stream after that many blocks (0 the embedding), no block past it run (cf-plm --layer)
-inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1) {
+// earlier receives the residue rows for each preceding state before the next block overwrites them.
+inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1,
+                       const std::function<void(int, const float*)>& earlier = {}) {
   int R = n + 2, C = t.C;
   float* x = scratch<float>("esm2.x", (size_t)R * C);
   float* xn = scratch<float>("esm2.xn", (size_t)R * C);
@@ -285,6 +287,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   };
   if (state == 0) { stateOut(); return; }
   for (int l = 0; l < t.layers; ++l) {
+    if (earlier) earlier(l, x + C);
     auto N = [&](const char* module, const char* leaf) { return blockName(l, module, leaf); };
     layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(N("attn_norm", "scale")), Wf(N("attn_norm", "offset")));
     gemm(xn, { N("q", "weights"), N("k", "weights"), N("v", "weights") }, qkv, R, C, 3 * C, 0.f);

@@ -31,6 +31,7 @@ time into `~/.cache/localfold/af3am-bioemu2`, or under `--weights-dir=<dir>`. `.
 |---|---|
 | `--job=<json>` / `--sequence=A:B` | an AlphaFold 3 job (protein, RNA, DNA, CCD and SMILES ligands, modified residues, declared bonds, inline MSAs), or protein chains joined by `:` |
 | `--a3m=<a.a3m>[,<b.a3m>]`, `--paired-a3m=<...>` | an alignment, merged over the protein chains or one a chain, and the paired rows of a complex |
+| `--pair-by=species\|taxid` | pair one `--a3m` a chain by organism, as AlphaFold-Multimer does (cf-af2's README) |
 | `--ccd=<components.cif>`, `--ccd-dir=<dir>` | read CCD components from a local dictionary; where components fetched from the RCSB are cached |
 
 There are no templates and no alignment search: bring an alignment with `--a3m` or inside the job.
@@ -61,7 +62,7 @@ Advanced options:
 | `--step-scale=S` | the sampler's step scale (default: the mode's) |
 | `--mem` | device memory in use at each phase, and the largest scratch buffers |
 | `<input dir> --weights=<dir>` | fold an already featurised directory, with the weights in `<dir>` |
-| `--serve=<dir>` | stay resident and fold each `<id>.job` that appears in `<dir>` |
+| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--steps`, `--samples`, `--step-scale`, `--passes`, `--sampler`, `--potentials`, `--defaults`, `--frames`, `--mode` and the propagation flags. Each output is byte-identical to folding that input alone |
 
 ## Output
 

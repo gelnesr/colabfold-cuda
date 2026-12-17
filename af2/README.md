@@ -65,6 +65,12 @@ carries any of them is refused by name rather than folded without it, and so are
   another MMseqs2 server instead (your own).
 - `--a3m=<a.a3m>[,<b.a3m>]` - one alignment per chain (one file for a single chain); `--paired-a3m=` gives a
   complex's paired rows.
+- `--pair-by=species` (or `taxid`) - pair a complex's per-chain alignments as AlphaFold-Multimer does, by organism:
+  each row labelled by the UniProt mnemonic ending `RepID=` in a UniRef100 header (`taxid`: that header's `TaxID=`,
+  stricter, since mnemonics such as `9CETA` are groups of organisms), then AlphaFold-Multimer 2.3's pairing,
+  deduplication and 2,048-row crop. The rows are written beside the input as `pair.<n>.paired.a3m` and
+  `pair.<n>.unpaired.a3m`. Rows with equal similarity to the query keep their alignment order, where AlphaFold's
+  quicksort leaves that order to numpy and the CPU.
 - `--max-msa=512`, `--max-extra=1024` - the number of cluster centres and extra rows; `--seed=N` seeds which rows
   are sampled (default: the first of the job's `modelSeeds`, else 0).
 
@@ -146,6 +152,13 @@ Advanced options:
 | `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
+
+### Many folds
+
+`--batch=<file>`, `--serve=<dir>` and `--server=<dir>` fold many inputs on one warm process
+([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--recycles`,
+`--tolerance`, `--use-dropout` (monomers), `--raw-confidences`, `--relax` and `--frames`; the model is the command's.
+Each output is byte-identical to folding that input alone.
 
 ## Output
 

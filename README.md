@@ -6,18 +6,21 @@ and BioEmu2, as native CUDA programs. Each model is one command at the top of th
 scores. It downloads the weights the first time, featurises the input and runs the alignment search if asked, all
 in one process. Nothing else needs installing: no Python, no Node, no PyTorch or JAX.
 
-These are the native backends of [LocalFold](https://github.com/sokrypton/localfold), whose web page and Colab
-notebook fold through them. This repository also stands alone.
+**[Case studies: structure prediction in C++ and CUDA](https://sokrypton.github.io/colabfold-cuda/)** - how this was
+built with coding agents, and how it measures against the original implementations (AlphaFold2, OpenFold3 and the
+AlphaFold 3 lineage) on an A100 and a GH200.
+
+These are the native backends of [LocalFold](https://github.com/sokrypton/localfold), whose
+[web page](https://localfold.org) and Colab notebook fold through them. This repository also stands alone.
 
 Implementing everything in standalone C++ and CUDA, dropping Python, JAX and PyTorch altogether, grew out of
 discussions with [Milot Mirdita](https://github.com/milot-mirdita) and
 [Christian Dallago](https://github.com/sacdallago), and we all converged on it. Their own Pallas and CUDA
 implementations then set the daily targets this one was pushed against.
 
-How it was built, and how it compares with the original implementations (AlphaFold2, OpenFold3 and the AlphaFold 3
-lineage, on an A100 and a GH200): **[the case studies](https://sokrypton.github.io/colabfold-cuda/)**. Every reference is run at its fastest
-(the authors' documented speed options, and Anthropic's kit where it covers the model); how to reproduce each number is
-in [bench/references](bench/references/REPRODUCE.md).
+In the [case studies](https://sokrypton.github.io/colabfold-cuda/), every reference is run at its fastest (the
+authors' documented speed options, and Anthropic's kit where it covers the model); how to reproduce each number is in
+[bench/references](bench/references/REPRODUCE.md).
 
 ## What is here
 
@@ -25,7 +28,7 @@ in [bench/references](bench/references/REPRODUCE.md).
 |---|---|---|
 | `./cf-af3` | AlphaFold 3 and ten models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, Mol-1, Helico (contact-conditioned, from `cf-mfold`'s contacts). Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | [`af3/`](af3/README.md) |
 | `./cf-af2` | AlphaFold 2: the five monomer models and the five multimer models | [`af2/`](af2/README.md) |
-| `./cf-ef2` | ESMFold2: a fold from the sequence alone, no alignment (fast models on ESM-C 600M and 300M, and the released models on ESM-C 6B) | [`ef2/`](ef2/README.md) |
+| `./cf-ef2` | ESMFold2: a fold from the sequence alone, no alignment (fast models on ESM-C 600M and 300M, and the released models on ESM-C 6B, with their 2.1 releases) | [`ef2/`](ef2/README.md) |
 | `./cf-bioemu2` | BioEmu2: an ensemble of structures rather than one | [`bioemu2/`](bioemu2/README.md) |
 | `./cf-rfd4p` | RFD4-Proteina, a design model | [`rfd4p/`](rfd4p/README.md) |
 | `./cf-msap` | MSA Pairformer: residue contacts from an alignment | [`msap/`](msap/README.md) |
@@ -96,9 +99,35 @@ bash build.sh bioemu2 && ./cf-bioemu2 --sequence=$SEQ --samples=10 --out=6mrr-en
 - Besides the PDB (or mmCIF), a fold writes AlphaFold 3-style confidence files: pLDDT, PAE, pTM, and ipTM for a
   complex (and, from `cf-af3`, the ranking score).
 - The KRAS job above takes about 1.6 s on an A100 once its weights are on disk.
-- Many AF3 folds: `./cf-af3 --batch=<file>` folds every line (`<out.pdb> <input flags>`) in one process, and
-  `./cf-af3 --serve=<dir>` keeps a model loaded so each `./cf-af3 --server=<dir> --job=...` is a warm fold (about
-  0.5 s for a small protein).
+- A complex from one alignment per chain: `--a3m=a.a3m,b.a3m --pair-by=species` pairs their rows by organism as
+  AlphaFold-Multimer does (`cf-af3`, `cf-af2` and `cf-bioemu2`; [`af2/README.md`](af2/README.md)).
+- Many folds, the same three ways for `cf-af3`, `cf-af2`, `cf-ef2` and `cf-bioemu2` (see "Many folds" below).
+
+### Many folds
+
+Each port loads its weights and starts CUDA in about a second, which is most of a small fold. Three flags pay
+that once:
+
+- `--batch=<file>` folds every line of `<file>` in one process. A line is `<out> <input flags> [its own settings]`,
+  quoted as a shell would; `#` starts a comment. The command's flags apply to every line, and a line's own settings
+  win over them:
+
+  ```
+  # lines.txt
+  a_s1.pdb --job=a.json --seed=1
+  a_s2.pdb --job=a.json --seed=2
+  b.cif    --sequence=MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ --steps=50
+  ```
+
+  `./cf-af2 --batch=lines.txt --model=model_1_multimer_v3` folds them on one warm process, each line featurised
+  while the ones before it fold. Each output is byte-identical to folding that line alone. A line that cannot be
+  read or featurised is reported by its line number and skipped; the rest fold, and the batch exits 1.
+- `--serve=<dir>` stays up with the model's weights on the device. Each `./cf-<port> --server=<dir> --job=...
+  --out=...` then featurises its input, hands it to the server, waits, and exits with the server's status: about 0.1-0.4 s a
+  command for a small protein, and byte-identical to a cold fold.
+- A batch line and a served job may set the same settings: the ones that change a fold but not the loaded model
+  (`--seed`, `--steps`, `--samples`, `--recycles`, sampler flags and the like - each port's `--help` lists its own).
+  Anything else, another model or precision, or a server of another port is refused by name.
 
 ## Speed
 
@@ -110,7 +139,7 @@ in each README's table (68 residues up to 512 or 1,044, depending on the model):
 | `cf-af2` | ColabFold 1.6.3, plain JAX | 7.8-12x |
 | `cf-af2` | ColabFold 1.6.3 with its fast kernels (colabfold-kernels 0.10) | 1.2-2.1x |
 | `cf-af3 --model=af3` | AlphaFold 3 (JAX) | 4.1-4.5x |
-| `cf-af3`, the other eight models | each model's PyTorch code (Boltz-2, Protenix-2, Chai-1, ...) | 3.1-91x |
+| `cf-af3`, the other nine models | each model's PyTorch code (Boltz-2, Protenix-2, Chai-1, ...) | 3.1-91x |
 | `cf-ef2` | biohub's `esm` package (PyTorch) | 1.9-11x |
 | `cf-bioemu2` | BioEmu2 (PyTorch) | 4.3-8.9x |
 | `cf-rfd4p` | RFD4-Proteina (PyTorch, compiled) | 5.6x |
@@ -178,7 +207,7 @@ it folds a fixed set of cases, scores them against the deposited crystal structu
 to a recorded baseline.
 
 ```
-python3 af3/gate.py       # nine of the ten AF3-lineage models (not Chai-1), ligands, nucleic acids, templates, a complex
+python3 af3/gate.py       # ten of the eleven AF3-lineage models (not Chai-1), ligands, nucleic acids, templates, a complex
 python3 af2/gate.py
 python3 ef2/gate.py
 python3 bioemu2/gate.py
@@ -232,3 +261,10 @@ Built on, besides the models themselves:
 - **NVIDIA's cuBLAS and cuBLASLt** for the dense matrix multiplications.
 - **[Ramith Hettiarachchi](https://github.com/ramithuh)**: RFD4-Proteina's fused triangle-multiplication output kernel
   ([#1](https://github.com/sokrypton/colabfold-cuda/pull/1)).
+
+Contributors (their pull requests are in the history):
+- **[Kieran Didi](https://github.com/kierandidi)**: annotated-mmCIF input and the installable wheels.
+- **[David Hyunyoo Jang](https://github.com/daylight-00)**: ESM-C and ESM3 residue states, and packing deep Chai-1 MSAs.
+- **[Diego Javier Zea](https://github.com/diegozea)**: AlphaFold 2's inference-time dropout and multi-template input.
+- **[Danial Gharaie](https://github.com/Danialgharaie)**: ESMFold2's inference options.
+- **[Arne Elofsson](https://github.com/arneelof)**: the requests and test data behind `--batch` and `--pair-by`.

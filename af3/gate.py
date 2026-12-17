@@ -2,7 +2,8 @@
 AlphaFold 3 on 5CAJ with its crystal as a template and on the barnase-barstar complex, each
 scored against the deposited structure. The signature of every case (CA RMSD, mean pLDDT, pTM)
 is held to gate-baseline.json; a fold that moves past the tolerance fails the gate. The `served` arm folds every
-case again on one resident server a model, as the worker does, and holds each to its own cold fold (served.py).
+case again on one resident server a model, as the worker does, and holds each to its own cold fold (served.py). The `batch`
+arm folds them again as one --batch a model, a broken line among them, each held to its cold fold too.
 
     python3 af3/gate.py                    # check against the baseline
     python3 af3/gate.py --write            # re-record it (after a deliberate change)
@@ -203,6 +204,13 @@ def served_arm():
     return len(problems)
 
 
+def batch_arm():
+    """The cases again as one --batch a model (served.py batched), each held to its own cold fold above."""
+    sys.path.insert(0, os.path.dirname(HERE))
+    from served import batch_arm as arm
+    return arm("af3", [(c[0], [f"--model={c[1]}", *c[2], *c[3]], os.path.join(TMP, c[0] + ".pdb")) for c in cases()], TMP)
+
+
 def run_defaults_rows():
     """--defaults (cpp/featurise/run_defaults.h) has a row for every model cf-af3 fetches (fetch.h's list, through
     tables.inc's aliases): a model without one is refused by --defaults, which a user reads as a broken flag."""
@@ -257,6 +265,8 @@ def main():
         failed += problem is not None
     if not only or "served" in only:
         failed += served_arm()
+    if not only or "batch" in only:
+        failed += batch_arm()
     if write:
         json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
         print(f"wrote {BASELINE}")

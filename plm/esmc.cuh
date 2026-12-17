@@ -283,17 +283,23 @@ __global__ void towerFp8EpilogueK(const float* __restrict__ D, float* __restrict
   Y[t] = beta != 0.f ? beta * Y[t] + y : y;
 }
 struct TowerW8 { const __nv_fp8_e4m3* w; const float* sw; };
-inline std::vector<void*> TOWER_W8_MEM;           // (the copies' own allocations, freed when the model is forgotten)
+inline std::vector<void*> TOWER_W8_MEM;           // (projections and scales released together)
+inline size_t TOWER_W8_BYTES = 0;
+inline void dropTowerCopies(std::map<std::string, TowerW8>& cache) {
+  for (void* p : TOWER_W8_MEM) CK(lfFree(p));
+  if (!TOWER_W8_MEM.empty()) ++MEM_GEN;
+  TOWER_W8_MEM.clear(); TOWER_W8_BYTES = 0;
+  cache.clear();
+}
 inline std::map<std::string, TowerW8>& towerW8Cache() {
   static std::map<std::string, TowerW8> cache;
   static const bool hook = (FORGET_HOOKS.push_back([] {
-    for (void* p : TOWER_W8_MEM) CK(cudaFree(p));
-    TOWER_W8_MEM.clear(); cache.clear(); TOWER_FP8 = -1;
+    dropTowerCopies(cache); TOWER_FP8 = -1;
   }), true);
   (void)hook;
   return cache;
 }
-// one matrix's e4m3 copy, from the form the tower holds it in (kept until the model is forgotten)
+// one matrix's e4m3 copy, from the form the tower holds it in (rebuilt after parking)
 inline TowerW8 towerW8(const std::string& w, int in, int out) {
   auto& cache = towerW8Cache();
   auto it = cache.find(w);
@@ -301,6 +307,7 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
   __nv_fp8_e4m3* w8; float* sw;
   CK(devMalloc(&w8, (size_t)in * out)); TOWER_W8_MEM.push_back(w8);
   CK(devMalloc(&sw, (size_t)out * sizeof(float))); TOWER_W8_MEM.push_back(sw);
+  TOWER_W8_BYTES += (size_t)in * out + out * sizeof(float);
   {
     const half* w16;
     if (const std::string k = towerKey(w); M.isResident(k)) {   // [in, out] codes, a float32 scale a column
@@ -523,9 +530,10 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 // the tower over ids [rows] (seq: each row's chain, attention stays within one): every hidden state handed to
 // onState(k, x) - k 0 the embedding, k 1..layers-1 the blocks', k layers the last block's after final_norm. lastState
 // below layers stops the tower once that state is handed over (cf-plm --layer: no block past it is run)
+// cf-plm requests EF2's fused LayerNorm rounding without writing the unused shim output.
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
                       float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
-                      int lastState = -1, bool singleChain = false) {
+                      int lastState = -1, bool singleChain = false, bool matchFold = false) {
   size_t R = e.rows; int C = e.model;
   ESMC_ONE_CHAIN = singleChain;
   if (!singleChain) {
@@ -539,13 +547,14 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   }
   float* x = scratch<float>("esmc.x", R * C);
   embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
+  if (!shimXn && lastState == 0) { onState(0, x); return; }
   bool useHalf = FAST || towerResident("blocks/0/qkv/weights");
   towerFp8Decide(e.layers, C, e.ffn);
   float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esmc.rope", R * 64));
   esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
-  float* last = scratch<float>("esmc.last", R * C);
+  const bool foldNorm = shimXn || matchFold;
   for (int l = 0; l < e.layers; ++l) {
-    if (shimXn) {
+    if (shimXn || (matchFold && l != lastState)) {
       std::string B = "blocks/" + std::to_string(l) + "/";
       if (useHalf) {
         half* xnh = scratch<half>("esmc.xnh", R * C);
@@ -559,8 +568,9 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     }
     onState(l, x);
     if (l == lastState) return;
-    esmcBlock(e, x, seq, l, cosSin, shimXn != nullptr);
+    esmcBlock(e, x, seq, l, cosSin, foldNorm);
   }
+  float* last = scratch<float>("esmc.last", R * C);
   layerNorm(x, last, R, C, W(towerKey("final_norm/scale")), nullptr);
   onState(e.layers, last);
 }

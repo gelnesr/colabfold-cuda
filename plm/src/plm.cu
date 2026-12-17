@@ -39,6 +39,30 @@ static void checkSequence(const std::string& name, const std::string& sequence) 
   if (sequence.size() > 65534) throw std::runtime_error(name + ": longer than 65534 residues");
 }
 
+// Resolve negative indices before checking for duplicates. Both towers visit states in increasing order.
+static std::vector<int> parseLayers(const std::string& arg, const std::string& model, int layers) {
+  if (arg.empty()) return {layers};
+  std::vector<int> wanted;
+  for (size_t at = 0; ; ) {
+    size_t end = arg.find(',', at), used = 0;
+    std::string token = arg.substr(at, end - at);
+    int k = 0;
+    try { k = std::stoi(token, &used); } catch (const std::exception&) { used = 0; }
+    if (!used || used != token.size()) throw std::runtime_error("--layer expects comma-separated integers");
+    if (k < 0) k += layers + 1;
+    if (k < 0 || k > layers)
+      throw std::runtime_error(model + " has states 0.." + std::to_string(layers) + " (or -1..-" + std::to_string(layers + 1) +
+                               "), not --layer=" + token);
+    if (std::find(wanted.begin(), wanted.end(), k) != wanted.end())
+      throw std::runtime_error("duplicate layer " + std::to_string(k));
+    wanted.push_back(k);
+    if (end == std::string::npos) break;
+    at = end + 1;
+  }
+  std::sort(wanted.begin(), wanted.end());
+  return wanted;
+}
+
 // int64 offsets (a float32 array, as the fold's _plm_offsets.npy is, is exact only to 2^24 residues)
 static void writeOffsets(const std::string& path, const std::vector<int64_t>& offsets) {
   std::string header = "{'descr': '<i8', 'fortran_order': False, 'shape': (" + std::to_string(offsets.size()) + ",), }";
@@ -57,6 +81,7 @@ static void writeOffsets(const std::string& path, const std::vector<int64_t>& of
 struct EsmcReplay {
   cudaGraphExec_t exec = nullptr;
   const float* output = nullptr;
+  float* earlier = nullptr;
   size_t length = 0, consecutive = 0;
 
   EsmcReplay() = default;
@@ -64,15 +89,28 @@ struct EsmcReplay {
   EsmcReplay& operator=(const EsmcReplay&) = delete;
   ~EsmcReplay() { reset(); }
 
+  void releaseCopies() {
+    if (earlier) releaseScratch({"plm.layers"});
+    earlier = nullptr;
+  }
+
   void reset(size_t next = 0) {
     if (exec) CK(cudaGraphExecDestroy(exec));
     exec = nullptr;
     output = nullptr;
+    releaseCopies();
     length = next;
     consecutive = 0;
   }
 
-  template<class Forward> void capture(Forward forward) {
+  template<class Forward> void capture(Forward forward, size_t extra) {
+    if (extra) {
+      earlier = scratch<float>("plm.layers", extra, false);
+      if (!earlier) {
+        fprintf(stderr, "cf-plm: insufficient memory for layer copies, running eagerly for this length\n");
+        return;
+      }
+    }
     cudaGraph_t graph = nullptr;
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
     forward();
@@ -82,6 +120,7 @@ struct EsmcReplay {
     if (made == cudaErrorMemoryAllocation) {
       cudaGetLastError();
       exec = nullptr;
+      releaseCopies();
       fprintf(stderr, "cf-plm: insufficient memory for the CUDA graph, running eagerly for this length\n");
       return;
     }
@@ -92,16 +131,17 @@ struct EsmcReplay {
 
 static const char* USAGE =
   "cf-plm --model=esm2-3b|esmc-300m|esmc-600m|esmc-6b (--sequence=SEQ | --fasta=FILE) [--out=PREFIX]\n"
-  "       [--layer=K] [--weights=DIR | --weights-dir=DIR] [--exact] [--no-fp8]\n"
+  "       [--layer=K[,K...]] [--weights=DIR | --weights-dir=DIR] [--exact] [--no-fp8]\n"
   "cf-plm --model=esm3-small (--sequence=SEQ | --input=FILE.json) [--out=PREFIX]\n"
   "       [--weights=DIR | --weights-dir=DIR] [--exact]\n"
-  "  --layer     the state after K blocks: 0 the embedding, the last (30, 36 or 80; the default) after the final\n"
-  "              LayerNorm, a negative K counted back from it (-1 the last); no block past it is run\n"
-  "  --sequence  one protein chain: PREFIX_embeddings.npy, one float32 row per residue\n"
+  "  --layer     state after K blocks (0 for the embedding, -1 for the final normalized state by default)\n"
+  "              Give --layer once. Indices must be distinct after resolving negative values.\n"
+  "              One layer writes PREFIX_embeddings.npy. A list runs through the deepest requested layer\n"
+  "              once and writes PREFIX_layer_K_embeddings.npy per layer using the nonnegative index K.\n"
+  "  --sequence  one protein chain, one float32 row per residue\n"
   "  --graph     replay the ESM-C tower for consecutive equal-length FASTA records\n"
-  "  --fasta     any number of chains, the weights loaded once: PREFIX_embeddings.npy (every record's rows in file\n"
-  "              order), PREFIX_offsets.npy (int64, each record's first row and then the total) and PREFIX_ids.txt\n"
-  "              (each record's name, the header's first word)\n";
+  "  --fasta     chains in file order, weights loaded once. All layers share PREFIX_offsets.npy (int64, each\n"
+  "              record's first row and then the total) and PREFIX_ids.txt (each header's first word)\n";
 
 static int run(int argc, char** argv) {
   processSettings(argc, argv);
@@ -115,8 +155,10 @@ static int run(int argc, char** argv) {
     else if (!a.find("--input=")) input = a.substr(8);
     else if (!a.find("--sequence=")) sequence = a.substr(11);
     else if (!a.find("--fasta=")) fasta = a.substr(8);
-    else if (!a.find("--layer=")) layerArg = a.substr(8);
-    else if (!a.find("--weights=")) bundle = a.substr(10);   // (--bundle=, its old name, rewritten by processSettings)
+    else if (!a.find("--layer=")) {
+      if (!layerArg.empty() || a.size() == 8) throw std::runtime_error("give --layer once with one or more integers");
+      layerArg = a.substr(8);
+    } else if (!a.find("--weights=")) bundle = a.substr(10);   // (--bundle=, its old name, rewritten by processSettings)
     else if (!a.find("--weights-dir=")) home = a.substr(14);
     else if (!a.find("--out=")) out = a.substr(6);
     else if (a == "--graph") graph = true;
@@ -144,24 +186,14 @@ static int run(int argc, char** argv) {
   const bool batch = !fasta.empty();
   std::vector<Record> records = batch ? readFasta(fasta) : std::vector<Record>{{"sequence", sequence}};
   for (auto& r : records) checkSequence(r.name, r.sequence);   // (every record, before any weights are fetched)
+  const int width = small ? 960 : medium ? 1152 : 2560;
+  const int layers = esm2Model ? 36 : small ? 30 : medium ? 36 : 80;
+  auto wanted = parseLayers(layerArg, model, layers);
+  const int layer = wanted.back();
   if (bundle.empty()) {
     if (home.empty()) home = lf::fetch::home();
     // af3-any-model's int8 towers, all four (the page's int3 ESM-C bundles are 0.38 relRMS from the float model)
     bundle = lf::fetch::blob(home, esm2Model ? "esm2" : small ? "esmc_300m" : medium ? "esmc_600m" : "esmc");
-  }
-  const int width = small ? 960 : medium ? 1152 : 2560;
-  const int layers = esm2Model ? 36 : small ? 30 : medium ? 36 : 80;
-  // --layer=K: the state after K blocks (0 the embedding, layers the last after the final LayerNorm, the default; a
-  // negative K counts back from it), and no block past it is run
-  int layer = layers;
-  if (!layerArg.empty()) {
-    size_t used = 0;
-    try { layer = std::stoi(layerArg, &used); } catch (...) { used = 0; }
-    if (used != layerArg.size() || layerArg.empty()) throw std::runtime_error("--layer takes an integer, not " + layerArg);
-    if (layer < 0) layer += layers + 1;
-    if (layer < 0 || layer > layers)
-      throw std::runtime_error(model + " has states 0.." + std::to_string(layers) + " (or -1..-" + std::to_string(layers + 1) +
-                               "), not --layer=" + layerArg);
   }
   FAST = !exact;
   if (esm2Model) M.loadBundle(bundle, "e", nullptr, "esm2/blocks/");
@@ -181,11 +213,13 @@ static int run(int argc, char** argv) {
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
     ffn = (int)dimOf(towerKey("blocks/0/fc2/weights"), 0);
   }
-  // every record's rows streamed into one array, its shape known from the lengths before the first is computed
   std::vector<int64_t> offsets{0};
   for (auto& r : records) offsets.push_back(offsets.back() + (int64_t)r.sequence.size());
-  const std::string embeddings = out + "_embeddings.npy";
-  FILE* f = openNpy(embeddings, {(size_t)offsets.back(), (size_t)width});
+  auto embeddings = [&](int k) {
+    return out + (wanted.size() == 1 ? "" : "_layer_" + std::to_string(k)) + "_embeddings.npy";
+  };
+  std::vector<FILE*> files(layers + 1);
+  for (int k : wanted) files[k] = openNpy(embeddings(k), {(size_t)offsets.back(), (size_t)width});
   EsmcReplay replay;
   for (auto& r : records) {
     if (graph && replay.length != r.sequence.size()) replay.reset(r.sequence.size());
@@ -195,34 +229,43 @@ static int run(int argc, char** argv) {
     tokens.push_back(2);
     int* ids = scratch<int>("plm.ids", n + 2);
     CK(cudaMemcpyAsync(ids, tokens.data(), tokens.size()*sizeof(int), cudaMemcpyHostToDevice, STREAM));
-    auto save = [&](const float* x) {
-      auto rows = download(x, (size_t)n * width);
-      fwrite(rows.data(), sizeof(float), rows.size(), f);
+    const size_t count = (size_t)n * width;
+    auto save = [&](int k, const float* x) {
+      auto rows = download(x, count);
+      fwrite(rows.data(), sizeof(float), rows.size(), files[k]);
+    };
+    // Capture copies before the next block overwrites x. Eager runs download each state immediately.
+    size_t slot = 0;
+    auto earlier = [&](int k, const float* x) {
+      if (!files[k]) return;
+      if (replay.earlier)
+        CK(cudaMemcpyAsync(replay.earlier + slot++ * count, x, count * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      else save(k, x);
     };
     if (esm2Model) {
       float* x = scratch<float>("plm.last", (size_t)n * width);
-      esm2::embedChain(esm2::tower(), ids, n, x, layer < layers ? layer : -1);
-      save(x);
+      esm2::embedChain(esm2::tower(), ids, n, x, layer < layers ? layer : -1, earlier);
+      save(layer, x);
     } else {
       Esmc e{n + 2, width, width/64, ffn, layers, 0, (float)sqrt(layers/36.)};
       int* chain = scratch<int>("plm.chain", n + 2);
       CK(cudaMemsetAsync(chain, 0, tokens.size()*sizeof(int), STREAM));
-      // Match EF2's fused dual LayerNorm rounding. Discard the first result (the shim input).
-      // Its affine parameters have no effect on the second result read by attention.
       auto forward = [&] {
         esmcTower(e, ids, chain, [&](int k, const float* x) {
+          if (k < layer) earlier(k, x + width);
           if (k == layer) replay.output = x + width;
-        }, scratch<float>("plm.shim", (size_t)e.rows * width), Cw("blocks/0/attn_norm/scale"), Cw("blocks/0/attn_norm/offset"),
-        layer < layers ? layer : -1, /*singleChain=*/true);
+        }, nullptr, nullptr, nullptr, layer < layers ? layer : -1, /*singleChain=*/true, /*matchFold=*/true);
       };
       // The first call sizes the scratch buffers and warms the cuBLAS plans.
-      if (graph && ++replay.consecutive == 2) replay.capture(forward);
+      if (graph && ++replay.consecutive == 2) replay.capture(forward, (wanted.size() - 1) * count);
       if (replay.exec) CK(cudaGraphLaunch(replay.exec, STREAM));
       else forward();
-      save(replay.output);
+      if (replay.earlier)
+        for (size_t i = 0; i + 1 < wanted.size(); ++i) save(wanted[i], replay.earlier + i * count);
+      save(layer, replay.output);
     }
   }
-  closeNpy(f, embeddings);
+  for (int k : wanted) closeNpy(files[k], embeddings(k));
   if (batch) {
     writeOffsets(out + "_offsets.npy", offsets);
     FILE* names = openOut(out + "_ids.txt", "w");

@@ -1077,10 +1077,10 @@ static int foldMain(int argc, char** argv) {
     // takes them: --out, --recycles, --tolerance, --use-dropout, --seed, --frames, --raw-confidences, and the precision where it is the
     // server's. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this loop had no else, and a flag it did not know folded as
     // though it were not there
-    const double tolerance0 = TOLERANCE; const bool raw0 = RAW_CONFIDENCES, relax0 = RELAX;
+    const double tolerance0 = TOLERANCE; const bool raw0 = RAW_CONFIDENCES, relax0 = RELAX, distogram0 = saveDistogram;
     serveJobs(serveDir, "af2", [&](const std::string& input, const std::vector<std::string>& flags) {
       DropoutOptions jobDropout{dropout.enabled};
-      std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; FRAMES_DIR.clear();
+      std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; saveDistogram = distogram0; FRAMES_DIR.clear();
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
         else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);
@@ -1090,6 +1090,7 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 7, "--seed=")) { if (!jobDropout.setSeed(f.c_str() + 7)) return 1; }
         else if (f == "--raw-confidences") RAW_CONFIDENCES = true;
         else if (f == "--relax") RELAX = true;
+        else if (f == "--save-distogram") saveDistogram = true;
         else if (f == "--fast" || f == "--exact") {
           if ((f == "--exact") == FAST) {
             fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
@@ -1099,7 +1100,7 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --recycles, "
-                          "--tolerance, --use-dropout, --seed, --frames, --raw-confidences, --relax); the rest are the server's, given when it starts\n", f.c_str());
+                          "--tolerance, --use-dropout, --seed, --frames, --raw-confidences, --relax, --save-distogram); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }

@@ -11,7 +11,7 @@ import numpy as np, struct
 from scipy.spatial import cKDTree
 from esp import ESP
 
-ONE_4PI_EPS0 = 138.935456   # kJ mol^-1 nm e^-2, OpenMM's
+ONE_4PI_EPS0 = 138.93545764438198   # kJ mol^-1 nm e^-2, OpenMM's
 
 def load(path):
     b = open(path, 'rb').read(); o = 0
