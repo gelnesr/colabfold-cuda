@@ -155,8 +155,9 @@ static int run(int argc, char** argv) {
     { std::map<std::vector<double>, int> seen;
       for (int u = 0; u < nU; u++) { const Cluster& C = hu[u]; UnitShape S{}; S.na = C.na; S.nc = C.nc; S.water = C.water; S.dOH = C.dOH; S.dHH = C.dHH;
         std::vector<double> key = {(double)C.na, (double)C.nc, (double)C.water, C.dOH, C.dHH};
-        for (int k = 0; k < 3; k++) { S.d2[k] = k < C.nc ? C.d2[k] : 0.f; key.push_back(S.d2[k]); }
-        for (int a = 0; a < 4; a++) { S.w[a] = a < C.na && hs.mass[C.atom[a]] > 0 ? 1 / hs.mass[C.atom[a]] : 0; key.push_back(S.w[a]); hUnit[u].atom[a] = C.atom[a < C.na ? a : 0]; }
+        for (int k = 0; k < 3; k++) { S.d2[k] = k < C.nc ? C.d2[k] : 0.0; key.push_back(S.d2[k]); }
+        for (int a = 0; a < 4; a++) { S.w[a] = a < C.na && hs.mass[C.atom[a]] > 0 ? 1 / hs.mass[C.atom[a]] : 0; key.push_back(S.w[a]); hUnit[u].atom[a] = C.atom[a < C.na ? a : 0];
+          S.m[a] = S.w[a] != 0 ? 1 / S.w[a] : 0; S.sw[a] = std::sqrt(S.w[a]); }   // (the step's mass and noise scale an atom: integrate.cuh's UnitShape)
         auto it = seen.find(key); if (it == seen.end()) { it = seen.emplace(key, (int)hShape.size()).first; hShape.push_back(S); }
         hUnit[u].shape = it->second; } }
     Unit* dU; CK(cudaMalloc(&dU, nU * sizeof(Unit))); CK(cudaMemcpy(dU, hUnit.data(), nU * sizeof(Unit), cudaMemcpyHostToDevice));
@@ -182,7 +183,7 @@ static int run(int argc, char** argv) {
     CK(cudaMemcpy(v, hv.data(), n * sizeof(double3), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dinvm, invm.data(), n * 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dmass, hs.mass.data(), n * 8, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dq, hs.q.data(), n * 8, cudaMemcpyHostToDevice));
-    IntegratorConsts ic{}; ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = std::exp(-gamma * dt); ic.kT = kB * T; ic.seed = seed; ic.tol = tol;
+    IntegratorConsts ic{}; ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = std::exp(-gamma * dt); ic.kT = kB * T; ic.seed = seed; ic.tol = tol; ic.bn = std::sqrt(ic.kT * (1 - ic.a * ic.a));   // (the noise's scale before an atom's sqrt(1/m))
     for (int k = 0; k < 3; k++) { ic.L[k] = hs.box[k]; ic.invL[k] = 1 / hs.box[k]; }
     CK(cudaMemcpyToSymbol(IC, &ic, sizeof ic));
     const int dof = 3 * n - (int)hs.ci.size() - 3;
@@ -241,6 +242,8 @@ static int run(int argc, char** argv) {
     int* flags; CK(cudaMalloc(&flags, 2 * FL * 4)); CK(cudaMemset(flags, 0, 2 * FL * 4));
     int* bwork; CK(cudaMalloc(&bwork, 16)); CK(cudaMemset(bwork, 0, 16));   // (the bonded kernel's term counter, zeroed by each step's gather)
     int nSM = 0; CK(cudaDeviceGetAttribute(&nSM, cudaDevAttrMultiProcessorCount, 0));
+    int perSM = 2048; CK(cudaDeviceGetAttribute(&perSM, cudaDevAttrMaxThreadsPerMultiProcessor, 0));
+    const int lanes = stepLanes(nU, nSM, perSM);   // (threads a unit: 4 where they fit on the GPU at once, else 1 - integrate.cuh)
     cudaGraphExec_t ge = nullptr;
     auto capture = [&]() {
     if (ge) CK(cudaGraphExecDestroy(ge));
@@ -263,7 +266,7 @@ static int run(int argc, char** argv) {
         StepArgs sa{nU, dU, dShape, x, v, f, nb.fslot, nb.inv, posq, nb.sorted ? nullptr : nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
                     nb.sortRef, nb.driftBits, nb.ovCap};
         sa.blown = nb.blown; { const double w = std::min({nb.width(0), nb.width(1), nb.width(2)}); sa.far2 = (float)(0.25 * w * w); }
-        stepUnits<<<(nU + 31) / 32, 32, 0, st>>>(sa);
+        if (lanes == 4) stepUnits<4><<<(4 * nU + 31) / 32, 32, 0, st>>>(sa); else stepUnits<1><<<(nU + 31) / 32, 32, 0, st>>>(sa);
     }
     CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g));
     };
