@@ -22,9 +22,11 @@ this machine; give a compute capability instead (`-arch=sm_80` for an A100) to b
 
 The OpenMM plugin is [openmm-opt](https://github.com/gelnesr/openmm-opt), a git submodule at `omm/openmm-opt` (clone
 this repository with `--recursive`, or `git submodule update --init`). It needs OpenMM 8.1 or later with its CUDA
-headers (conda-forge's `openmm` has them), CMake 3.24+ and `scikit-build-core`:
+headers (conda-forge's `openmm` has them), a CUDA toolkit with `nvcc` of the same major version as OpenMM's CUDA, CMake
+3.24+ and `scikit-build-core`:
 
 ```
+pip install scikit-build-core "cmake>=3.24"
 pip install --no-build-isolation ./omm/openmm-opt
 ```
 
@@ -70,7 +72,7 @@ mass for a 4 fs step.
 | `--report=N` | 1000 | steps between printed reports; a multiple of `--graph`. The first interval warms up untimed |
 | `--graph=N` | 50 | steps in one CUDA graph; even, at least 2 |
 | `--tolerance=` | 1e-5 | constraint tolerance |
-| `--check` | | compare the forces with OpenMM's (the export carries them), then run until the list hands on atoms past their half skins, comparing that step's forces with a fresh list's |
+| `--check` | | compare the forces with OpenMM's (the export carries them); run 2,000 steps after a 2,500-step warm-up, failing unless the temperature changes from report to report and stays within 10% of `--temperature` (the mean within 5%), the worst constraint stays under `--tolerance` and the list is rebuilt; then run until the list hands on atoms past their half skins, comparing that step's forces with a fresh list's |
 | `--skin=`, `--skin-h=`, `--overflow=N` | by timing | the list's skins (nm) and overflow cap; chosen by timing at the start unless given |
 
 Advanced options: `--c=`, `--P=`, `--c1=`, `--col=`, `--nf=` set the ESP split and mesh by hand; `--sorted` uses the
@@ -163,7 +165,7 @@ the export above; or `--arms=omm,stock` without them). Each test prints ok or FA
 
 ESP is by Liang, Lu, Barnett, Greengard and Jiang ([arXiv:2505.09727](https://arxiv.org/abs/2505.09727)). The physics,
 force fields and the plugin interface are OpenMM's. The code here is the repository's own (see the top-level
-[README](../README.md)); the engine and plugin are [openmm-opt](https://github.com/gelnesr/openmm-opt) (COFFEE-WARE); `relax/lbfgs` is liblbfgs (Copyright (c) 1990 Jorge Nocedal, 2007-2010 Naoaki Okazaki), under
+[README](../README.md)); the engine and plugin are [openmm-opt](https://github.com/gelnesr/openmm-opt) by [Gina El Nesr](https://github.com/gelnesr) (COFFEE-WARE); `relax/lbfgs` is liblbfgs (Copyright (c) 1990 Jorge Nocedal, 2007-2010 Naoaki Okazaki), under
 the permission notice in its own files.
 
 ## Layout

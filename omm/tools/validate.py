@@ -14,6 +14,9 @@ import numpy as np
 import openmm as mm, openmm.unit as u
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
 import systems
+try:   # installed, openmm-opt computes every NonbondedForce (its .pth loads it): off, so the stock arm is stock OpenMM - the
+    import openmm_opt; openmm_opt.set_drop_in(False)   # omm arms ask for openmm-opt's force by name
+except ImportError: pass
 ap = argparse.ArgumentParser()
 ap.add_argument('what', choices=['nve', 'nvt', 'npt'])
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', default=None)
