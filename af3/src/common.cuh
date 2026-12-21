@@ -103,6 +103,7 @@ inline FILE* openOut(const std::string& path, const char* mode) {
 struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
+  bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
@@ -112,6 +113,23 @@ inline const ProcessSettings& proc() { return processSettingsHeld(); }
 // Every other port leaves --fp8 in argv, where its parser refuses it by name.
 // The weights flags' old spellings (--bundle=, --int8=, --fold-bundle=, --esmc-bundle=, --esm-bundle=) are rewritten to
 // --weights=, --esmc-weights= and --esm-weights= here too, so no port's parser lists them (cpp/featurise/weights_dir.h).
+// One precision path a port: --fast named it, and is dropped with a note. The float32 path the gates and oracles
+// test against is --f32, which no --help lists: a reference, not a mode to fold in. --exact, its old name, is an alias
+// (rewritten to --f32 here, so no port's parser lists it). Taken here for the command line, and by jobPrecisionFlag
+// for a served job's.
+inline void noteFastRetired() {
+  static bool said = false;
+  if (!said) fprintf(stderr, "--fast is retired (it named the default, the one precision path) and is ignored\n");
+  said = true;
+}
+// A served job's precision flag, against its server's path (f32: started with --f32): 0 not one, 1 taken (it changes
+// nothing), -1 refused (said why). A job cannot switch the path: the weights and every buffer are laid out for it.
+inline int jobPrecisionFlag(const std::string& f, bool f32) {
+  if (f == "--fast") { noteFastRetired(); return 1; }
+  if (f != "--f32" && f != "--exact") return 0;   // (--exact: --f32's old name)
+  if (!f32) { fprintf(stderr, "--f32: this server folds on the default path - start one with --f32 for this fold\n"); return -1; }
+  return 1;
+}
 inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
   lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
@@ -121,6 +139,9 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
     if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
     else if (!fp8ByDefault && !strcmp(argv[i], "--fp8")) s.noFp8 = false;
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
+    else if (!strcmp(argv[i], "--fast")) noteFastRetired();
+    else if (!strcmp(argv[i], "--f32")) { s.f32 = true; argv[kept++] = argv[i]; }
+    else if (!strcmp(argv[i], "--exact")) { s.f32 = true; argv[kept++] = const_cast<char*>("--f32"); }   // (--f32's old name)
     else argv[kept++] = argv[i];
   }
   argc = kept;
@@ -1781,10 +1802,11 @@ inline int ccMajor() { return ccOf() / 10; }
 static __global__ void fp8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
 // FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on, Hopper's 9.0 aside, below; an A100 has none). --no-fp8 keeps the 16-bit
 // forms on such a card - FP8 is an approximation, and without it an L4's or an RTX's fold is an A100's. Every FP8 form
-// in every port asks this (af2's emulated one asks proc().noFp8 too)
+// in every port asks this (af2's emulated one asks proc().noFp8 and proc().f32 too)
 inline bool fp8Tensor() {
   static const bool on = [] {
-    if (proc().noFp8 || __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1204) return false;     // (no FP8 mma before CUDA 12.4)
+    // (--f32, the float32 reference arm: no FP8 form, whatever path asks - not only the 16-bit ones that call this today)
+    if (proc().noFp8 || proc().f32 || __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1204) return false;     // (no FP8 mma before CUDA 12.4)
     // (not an older architecture's code run on this card - an A100's build on an L4 - where the FP8 kernels are empty)
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK));
     if (a.ptxVersion < 89) return false;

@@ -111,8 +111,11 @@ goes.
 | 5CAJ with its crystal (monomer template) | 2.0e-5 | 1.2e-3 | 47.41 both |
 | model_1_ptm, four recycled passes (`--passes 4`) | 1.2e-6 | | |
 
-Every intermediate seam is 1e-8 to 5e-7 in float32 (the monomer template's torsion rows are
-1.5e-5, computed in double because a degenerate dihedral is ill-conditioned in f32).
+In the original measurements above, intermediate relative RMS errors were 1e-8 to 5e-7 in
+float32 and 1.5e-5 for monomer template torsion rows. Torsions use double precision except
+for masked frames with two leading zero points in `--exact`. Those follow GPU JAX float32
+arithmetic because the template projection still reads the angle. At strict template distance
+bin edges, `--exact` also rounds each squared component before summing.
 
 ## `--fast` (the default since 2026-11-16; `--exact` is the float32 oracle path)
 
@@ -748,13 +751,18 @@ fold. The gate also checks every local `data-*/` that has an `oracle/`, in both 
 and on the Evoformer's pair: an unconverged fold's structure module amplifies (1BRS from its
 sequences turns 3e-4 at its input into 9e-3 on its atoms), so the pair is the seam that separates
 a reordered sum from a defect. Those
-directories are gitignored and built by hand:
+directories are gitignored. To build one, use a Python environment with the
+[af3-any-model](https://github.com/sokrypton/alphafold3) dependencies and run `bash build.sh featurise`
+if needed. Set `REFERENCE` to that checkout and `PARAMS` to the directory containing `params_model_1_ptm.npz`.
 
-```
-cpp/featurise/af2-featurise af2/data-x --sequence=... [--template=...] --recycles=0 \
-    --weights=af2/weights-model_1_ptm
-~/.venv-lfjax/bin/python af2/oracle.py af2/data-x --weights af2/weights-model_1_ptm \
-    --model model_1_ptm --out af2/data-x/oracle
+```bash
+export PYTHONPATH="$REFERENCE/src${PYTHONPATH:+:$PYTHONPATH}"
+python dev/tools/af2/export_weights.py --model model_1_ptm --params "$PARAMS" \
+    --reference "$REFERENCE" --out af2/weights-model_1_ptm
+cpp/featurise/af2-featurise af2/data-6mrr --recycles=0 --weights=af2/weights-model_1_ptm \
+    --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE
+python af2/oracle.py af2/data-6mrr --weights af2/weights-model_1_ptm --model model_1_ptm \
+    --params "$PARAMS" --reference "$REFERENCE" --out af2/data-6mrr/oracle
 ```
 
 The oracles compare against af3-any-model on DeepMind's float32 weights, so their arm runs from

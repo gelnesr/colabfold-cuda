@@ -93,7 +93,7 @@ Monomer models 3–5 have no template embedder and refuse template inputs.
 
 `--use-dropout` enables ColabFold's `eval_dropout` for monomer models 1–5. It is off by default,
 including with `--defaults`. Models 1 and 2 can use zero to four templates. AlphaFold-Multimer
-rejects this option. Both the usual fast path and `--exact` support it.
+rejects this option. Both the usual fast path and `--f32` support it.
 
 For five samples per template-enabled model, supply the same query sequence, alignment and templates
 on each call. Here `query.a3m` starts with a FASTA header and the full query on the next line.
@@ -125,7 +125,7 @@ A server `--seed=N` then applies only to jobs requesting dropout. A job can over
 without changing the default for subsequent jobs.
 
 For numerical comparisons, use identical prepared features, weights and masks.
-`--exact` keeps the recycled state in float32. ColabFold 1.5.5 normally rounds it to float16
+`--f32` keeps the recycled state in float32. ColabFold 1.5.5 normally rounds it to float16
 between passes, and its default inference precision differs from the native fast path.
 See the [dropout tests](../dev/af2-dropout.md) for a reproducible mask comparison.
 
@@ -139,7 +139,7 @@ See the [dropout tests](../dev/af2-dropout.md) for a reproducible mask compariso
 | `--recycles=N` | 3 | N+1 passes through the network |
 | `--use-dropout` | off | inference-time dropout for monomers, seeded by `--seed=N` |
 | `--tolerance=<A>` | off | stop early once a pass moves the structure less than this (ColabFold's rule, from the second pass on) |
-| `--defaults` | | ColabFold 1.6.3's own settings for the model where the command sets none (`cpp/featurise/run_defaults.h`, from AlphaFold's `config.py`): monomer models 3 recycles, no early stop, 512 MSA rows and 5,120 extra (models 1, 3, 4) or 1,024 (2, 5); multimer v3 models 20 recycles, stopping at 0.5 A, 508 rows and 2,048 extra (models 1-3) or 1,152 (4, 5). ColabFold folds all five models and ranks them; this folds the one `--model` names. With a template ColabFold takes models 1 and 2 to 508 rows, which this does not |
+| `--defaults` | | ColabFold 1.6.3's own settings for the model where the command sets none (`cpp/featurise/run_defaults.h`, from AlphaFold's `config.py`): monomer models 3 recycles, no early stop, 512 MSA rows (508 with a template, models 1 and 2) and 5,120 extra; multimer v3 models 20 recycles, stopping at 0.5 A, 508 rows and 2,048 extra. These are the depths ColabFold actually runs every model at, not `config.py`'s per-model ones (1,024 extra for monomer 2 and 5, 1,152 for multimer 4 and 5): it compiles model 3 (and model 1 with templates) and swaps the other models' weights into those. ColabFold folds all five models and ranks them; this folds the one `--model` names |
 | `--frames=<dir>` | | write every pass's result as it lands (see "Watching a fold") |
 | `--relax` | | AlphaFold 2's Amber relaxation of the fold, as `run_alphafold.py` runs it, natively on the GPU ([`omm/relax`](../omm/relax/README.md)): writes `<stem>_relaxed.pdb` beside the fold |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
@@ -148,7 +148,6 @@ Advanced options:
 
 | flag | |
 |---|---|
-| `--exact` | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
 | `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
@@ -207,7 +206,7 @@ downloads them without folding (it takes `--weights-dir` too).
 
 ## Accuracy
 
-With `--exact`, the atoms agree with the float32 JAX reference to 2e-5 or better (most cases ~1e-6). On the default
+With `--f32`, the atoms agree with the float32 JAX reference to 2e-5 or better (most cases ~1e-6). On the default
 fast path they are within 4e-4 to 5.5e-3, and pLDDT within 0.01. Against deposited structures, on the published
 weights (the gate's cases and baseline):
 

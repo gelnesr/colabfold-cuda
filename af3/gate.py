@@ -1,7 +1,7 @@
 """The native port's regression gate: every AF3-lineage model folds 6MRR from its sequence, plus
 AlphaFold 3 on 5CAJ with its crystal as a template and on the barnase-barstar complex, each
-scored against the deposited structure. The signature of every case (CA RMSD, mean pLDDT, pTM)
-is held to gate-baseline.json; a fold that moves past the tolerance fails the gate. The `served` arm folds every
+scored against the deposited structure. The signature of every case (CA RMSD, mean pLDDT, pTM, and for
+Boltz-2's affinity case its log10 IC50 and binder probability) is held to gate-baseline.json; a fold that moves past the tolerance fails the gate. The `served` arm folds every
 case again on one resident server a model, as the worker does, and holds each to its own cold fold (served.py). The `batch`
 arm folds them again as one --batch a model, a broken line among them, each held to its cold fold too.
 
@@ -43,6 +43,13 @@ SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE
 # RMSD may move this much (A), pLDDT this much (points) before the gate fails: an f16 path
 # reorders sums, so a kernel change that is right still moves the last digits
 TOL_RMSD, TOL_PLDDT, TOL_PTM = 0.05, 0.5, 0.01
+# ...and Boltz-2's affinity this much (log10 IC50, binder probability): its second pass runs in f32, but the crop it
+# reads is cut from the first fold, whose f16 path may move a coordinate
+TOL_AFFINITY, TOL_BINDER = 0.05, 0.01
+# ATP as its 4- anion: Boltz-2 standardises an affinity binder's SMILES (cpp's smiles_standardise.h) and this one
+# comes out neutral, so the case cannot pass on a binder featurised as written
+ATP_4MINUS = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)([O-])OP(=O)([O-])OP(=O)([O-])[O-])[C@@H](O)[C@H]1O"
+ATP_STANDARDISED = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)(O)OP(=O)(O)OP(=O)(O)O)[C@@H](O)[C@H]1O"
 
 
 def chain_sequence(pdb, chain):
@@ -95,6 +102,11 @@ def cases():
     # template reached the trunk at a quarter strength and this read 1.6-2.3 A where native Boltz-2 reads 0.26-0.43
     out.append(("boltz2-5caj-template", "boltz2", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
+    # Boltz-2's binding affinity (--affinity): the binder's SMILES standardised, the first fold's best sample cropped
+    # to 256 tokens around it (223 of 292 here), the crop folded again with its own alignment rows, then the head
+    # (--affinity is the featuriser's flag as well as the fold's: it standardises the binder and records the input's flags)
+    out.append(("boltz2-5caj-atp-affinity", "boltz2", [f"--sequence={seq}", f"--a3m={a3m}", f"--smiles={ATP_4MINUS}",
+                "--affinity=B"], [], [crystal_5caj, "A"]))
     # Helico: from the sequence alone, and a NATURAL protein with a contact list (fixtures/5caj-a.contacts, the crystal's
     # CB pairs within 8 A, dev/tools/helico_contacts_from_pdb.py) - where the contact table is the whole fold (pLDDT 27
     # without it, 91 with), so a build that dropped the table, or read it wrong, cannot pass. A designed protein could:
@@ -131,6 +143,13 @@ def run(name, model, inputs, fold, ref, codes=None):
     timing = re.search(r"total ([\d.]+) ms", text)
     got = {"rmsd": float(r.group(1)) if r else None, "plddt": float(m.group(1)), "ptm": m.group(2),
            "ms": float(timing.group(1)) if timing else None}
+    if "--affinity=B" in inputs:
+        a = re.search(r"^affinity: log10\(IC50 / uM\) (-?[\d.]+)\s+binder probability ([\d.]+)", text, re.M)
+        if not a or not os.path.exists(pdb[:-4] + "_affinity.json"):
+            return {"error": "no affinity result"}
+        if f"-> {ATP_STANDARDISED}" not in text:
+            return {"error": "the binder was not standardised as Boltz-2 does it"}
+        got["affinity"], got["binder"] = float(a.group(1)), float(a.group(2))
     if codes is not None:
         b = subprocess.run([sys.executable, os.path.join(HERE, "bonds.py"), pdb, codes], capture_output=True, text=True).stdout
         for cls in ("ligand", "nucleic"):
@@ -225,10 +244,19 @@ def run_defaults_rows():
 
 def main():
     write = "--write" in sys.argv
-    only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
+    selection = [a for a in sys.argv[1:] if a == "--only" or a.startswith("--only=")]
+    if len(selection) > 1 or "--only" in selection:
+        sys.exit("use one --only=<name>[,<name>...]")
+    only = selection[0].split("=", 1)[1].split(",") if selection else None
+    folds = cases()
+    if only:
+        valid = {"defaults", "served", "batch"} | {key for case in folds for key in case[:2]}
+        for name in only:
+            if name not in valid:
+                sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     failed = 0
-    for case in cases():
+    for case in folds:
         name, model, inputs, fold, ref = case[:5]
         codes = case[5] if len(case) > 5 else None
         if only and model not in only and name not in only:
@@ -245,11 +273,14 @@ def main():
             if want.get("rmsd") is not None: ok = ok and got["rmsd"] is not None and abs(got["rmsd"] - want["rmsd"]) <= TOL_RMSD
             for cls in ("ligand", "nucleic"):     # bond rms may move 0.01 A
                 if cls in want: ok = ok and cls in got and abs(got[cls] - want[cls]) <= 0.01
+            for key, tol in (("affinity", TOL_AFFINITY), ("binder", TOL_BINDER)):
+                if key in want: ok = ok and key in got and abs(got[key] - want[key]) <= tol
             verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
             failed += not ok
         if write and "error" not in got:
-            base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic") if k in got}
+            base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic", "affinity", "binder") if k in got}
         extra = "".join(f"{cls} {got[cls]:.3f}  " for cls in ("ligand", "nucleic") if cls in got)
+        if "affinity" in got: extra += f"log10 IC50 {got['affinity']:.4f}  p {got['binder']:.4f}  "
         rmsd = f"RMSD {got['rmsd']:.3f} A  " if got.get("rmsd") is not None else "RMSD   -      "
         line = (f"{name:22s} " + (f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}"
                                    f"{got['ms']:7.1f} ms  " if "error" not in got else "") + verdict)

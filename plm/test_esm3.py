@@ -108,8 +108,7 @@ def check(bundle, refs, work, int8, require_bf16):
     cache.mkdir(parents=True)
     args = [exe, "--model=esm3-small", "--input=" + str((refs / "SX.json").resolve())]
     root = f"--weights-dir={cache.parent}"
-    for flags in ([root, cli[-1]], [cli[-1], "--fast", "--exact"],
-                  [cli[-1], "--fasta=x.fa"], [cli[-1], "--layer=1"]):
+    for flags in ([root, cli[-1]], [cli[-1], "--fasta=x.fa"], [cli[-1], "--layer=1"]):
         result = subprocess.run([*args, *flags], cwd=work, capture_output=True)
         assert result.returncode == 1 and b"cf-plm:" in result.stderr
     if int8:

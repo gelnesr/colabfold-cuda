@@ -176,6 +176,7 @@ inline void templateEmbedding(float* pair, const float* pairMask, int L, bool pa
 // The 88 template pair inputs - dgram(39) | mask_2d | aatype_j(22) | aatype_i(22) | unit vector(3, zeros:
 // use_template_unit_vector is off in every shipped monomer config) | backbone mask - all multiplied by
 // the backbone mask, through embedding2d (88 -> 64)
+template <bool Fast>
 __global__ void templatePairInputMonomerK(const int* __restrict__ tAatype, const float* __restrict__ tPos,
                                           const float* __restrict__ tMask, const float* __restrict__ w,
                                           const float* __restrict__ b, float* __restrict__ act, int L, int C) {
@@ -193,7 +194,10 @@ __global__ void templatePairInputMonomerK(const int* __restrict__ tAatype, const
   int pi = rawAi == 7 ? 1 : 3, pj = rawAj == 7 ? 1 : 3;
   float m2 = tMask[(size_t)i * 37 + pi] * tMask[(size_t)j * 37 + pj];
   float d2 = 0.f;
-  for (int k = 0; k < 3; ++k) { float d = tPos[((size_t)i * 37 + pi) * 3 + k] - tPos[((size_t)j * 37 + pj) * 3 + k]; d2 += d * d; }
+  for (int k = 0; k < 3; ++k) {
+    float d = tPos[((size_t)i * 37 + pi) * 3 + k] - tPos[((size_t)j * 37 + pj) * 3 + k];
+    d2 += Fast ? d * d : __fmul_rn(d, d);  // JAX squares before reducing. FMA can cross a strict bin edge.
+  }
   float lo0 = 3.25f + (50.75f - 3.25f) * lane / 38.f, hi0 = 3.25f + (50.75f - 3.25f) * (lane + 1) / 38.f;
   uint32_t m0 = __ballot_sync(~0u, d2 > lo0 * lo0 && d2 < hi0 * hi0);
   int b1 = 32 + lane;
@@ -300,9 +304,10 @@ inline void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, 
   if (T > 8) { fprintf(stderr, "at most 8 templates\n"); lfExit(1); }
   float* reps = scratch<float>("mtmpl.reps", (size_t)T * pairs * C);
   int nb = monomerTemplateBlocks();
+  auto pairInput = FAST ? templatePairInputMonomerK<true> : templatePairInputMonomerK<false>;
   for (int k = 0; k < T; ++k) {
     float* act = reps + (size_t)k * pairs * C;
-    templatePairInputMonomerK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(Idev("t/aatype") + (size_t)k * L,
+    pairInput<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(Idev("t/aatype") + (size_t)k * L,
       W("t/positions") + (size_t)k * L * 37 * 3, W("t/mask") + (size_t)k * L * 37,
       P(S + "embedding2d/weights"), P(S + "embedding2d/bias"), act, L, C);
     for (int b = 0; b < nb; ++b) {        // the MONOMER's order: both attentions, then both multiplications
@@ -357,7 +362,10 @@ __device__ inline void cross3(const float* a, const float* b, float* o) {
   o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
 }
 // monomer: aatype(22) | torsion sin,cos(14) | alt torsion sin,cos(14) | torsion mask(7) = 57, and the row's
-// mask (the psi torsion's) - all_atom.atom37_to_torsion_angles, placeholder off (zero_init)
+// mask (the psi torsion's) - all_atom.atom37_to_torsion_angles, placeholder off (zero_init). A torsion missing an
+// atom (the first residue's pre-omega, the residue after a gap, an unresolved chi) is excluded: its sine and cosine
+// are 0 and its mask says so. Stock AF2 feeds the roundoff of a frame built from padded (0, 0, 0) atoms there;
+// af2/oracle.py excludes them too (exclude_missing_torsions), and the multimer embedder masks its chis the same way.
 __global__ void templateTorsionFeatK(const int* tAatype, const float* tPos, const float* tMask, const int* chiIdx,
                                      const float* chiMaskT, const float* chiPi, float* feat, float* rowMask, int L) {
   __shared__ float zp[9];
@@ -384,9 +392,6 @@ __global__ void templateTorsionFeatK(const int* tAatype, const float* tPos, cons
   for (int k = 0; k < 22; ++k) f[k] = (k == min(max(aaRaw, 0), 21)) ? 1.f : 0.f;
   for (int t = 0; t < 7; ++t) {
     // frame: e0 = origin - neg_x, e1 = xy - origin (Gram-Schmidt), origin = atom 2; the fourth atom in it.
-    // In double: at residue 0 the previous atoms are zero padding and Gram-Schmidt cancels to a vector
-    // ~1e-14 of the backbone's, which the 1e-8 regulariser should leave near zero - in float the
-    // cancellation's rounding was amplified into an O(1) pre-omega (the reference's is exactly 0)
     double e0[3], e1[3], e2[3], d[3];
     for (int k = 0; k < 3; ++k) { e0[k] = (double)atoms[t][2][k] - atoms[t][1][k]; e1[k] = (double)atoms[t][0][k] - atoms[t][2][k];
                                   d[k] = (double)atoms[t][3][k] - atoms[t][2][k]; }
@@ -397,10 +402,7 @@ __global__ void templateTorsionFeatK(const int* tAatype, const float* tPos, cons
     double y = e1[0] * d[0] + e1[1] * d[1] + e1[2] * d[2], z = e2[0] * d[0] + e2[1] * d[1] + e2[2] * d[2];
     double nn = sqrt(z * z + y * y + 1e-8);
     float sn = (float)(z / nn), cs = (float)(y / nn);
-    // ...and the first residue's pre-omega is DEFINED as zero: its "previous" atoms are padding, the frame
-    // degenerate, and its exact value the regulariser's ~0 - the reference's float arithmetic happens to
-    // cancel to exactly 0 there, where any other rounding gives noise of either sign
-    if (t == 0 && i == 0) sn = cs = 0.f;
+    if (!tm[t]) sn = cs = 0.f;
     if (t == 2) { sn = -sn; cs = -cs; }
     float alt = t >= 3 ? 1.f - 2.f * chiPi[a * 4 + t - 3] : 1.f;
     f[22 + t * 2] = sn; f[22 + t * 2 + 1] = cs;
@@ -444,7 +446,7 @@ inline void templateRows(int L, int T, bool multimer, float* rows, float* rowMas
                                                            feat + (size_t)k * L * F, rowMask + (size_t)k * L, L);
     else
       templateTorsionFeatK<<<blocks(L, 128), 128, 0, STREAM>>>(aat, pos, msk, symbolPtr(CHI_ATOM_INDICES), symbolPtr(CHI_ANGLES_MASK),
-                                                               symbolPtr(CHI_PI_PERIODIC), feat + (size_t)k * L * F, rowMask + (size_t)k * L, L);
+                                                  symbolPtr(CHI_PI_PERIODIC), feat + (size_t)k * L * F, rowMask + (size_t)k * L, L);
   }
   float* hid = scratch<float>("trow.hid", (size_t)T * L * 256);
   linearB(feat, E + "template_single_embedding", -1, hid, (size_t)T * L, F, 256, true);

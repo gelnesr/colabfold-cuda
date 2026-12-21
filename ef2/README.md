@@ -108,6 +108,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
 | `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (one GPU, without frames, server or oracle) |
 | `--seed=N` | a `--job`'s first `modelSeeds`, else 0 | the sampler's noise |
+| `--samples=N` | 1 | diffusion samples from one trunk (1 to 64). Each is written as `<out>_sample<k>` with its JSONs; `--out` is the best by pTM (0.8 ipTM + 0.2 pTM for a complex). The ranking is this port's: biohub's `fold()` returns the samples in order and picks none. Sample 0 is the one-sample fold. Not with `--frames` or `--embeddings-only` |
 | `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
 | `--passes=N` | the checkpoint's (its recycles + 1, else 4) | trunk passes |
 | `--defaults` | | biohub's own `ESMFold2Processor.fold` settings where unset: 21 passes (its `num_loops` 20). Its 200 steps, its language-model dropout of 0.3 (over the checkpoints' 0.25, a fresh mask each pass) and its MSA handling (a fresh 1,024-row draw every pass, one 10% column mask for the fold) are already the defaults. On the CASP17 12er (5 seeds) 21 passes did not help, mean lDDT 0.82 against 0.84 at 4 - measured before the per-pass draw and the 0.3 |
@@ -116,7 +117,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--save-plm-embeddings` | | save [per-residue ESM-C states](../plm/README.md#during-folding) for a single local job |
 | `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--batch` or `--frames` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
-| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--steps`, `--passes`, `--defaults`, `--msa-draw`, sampler flags, `--inputs-window`, `--frames` and the inference options below. Each output is byte-identical to folding that line alone |
+| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--samples`, `--steps`, `--passes`, `--defaults`, `--msa-draw`, sampler flags, `--inputs-window`, `--frames` and the inference options below. Each output is byte-identical to folding that line alone |
 
 Advanced options:
 
@@ -124,7 +125,6 @@ Advanced options:
 |---|---|
 | `--inputs-window=N` | the atom inputs' attention window, in atoms (default 128, biohub's reading); `0` attends densely |
 | `--update=exponential`, `--schedule=geometric`, `--no-churn` | alternative sampler discretisations (the defaults are Euler, Karras and churn); no default changes |
-| `--exact` | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
 | `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the trunk's busiest kernels and the start-up's times (needs CUPTI) |
@@ -142,7 +142,7 @@ still accepts the output flags.
 | flag | default | effect |
 |---|---|---|
 | `--lm-mask-rate=P` | 0 | Mask each residue with probability P once before ESM-C. Chain boundaries stay intact. |
-| `--lm-dropout=P` | 0.3 | Drop elements of the language model pair representation independently each pass on released 6B models. |
+| `--lm-dropout=P` | 0.3 | Drop elements of the language model pair representation, as biohub's `fold()` does: a fresh mask each pass on released 6B models, one mask per fold on the experimental models (`ef2-fast-600m`). `0` turns it off. |
 | `--msa-max-depth=N` | checkpoint (1024) | Draw up to N alignment rows per pass, including the query. N must be positive. This applies after the featuriser's `--max-msa` limit. |
 | `--msa-column-mask-rate=P` | checkpoint (0.1) | Mask non-query rows in selected columns. The same columns are masked across passes. |
 
@@ -157,6 +157,7 @@ For `--out=fold.pdb`:
 | `fold.pdb` | the structure with per-atom pLDDT in the B-factor field |
 | `fold_confidences.json` | per-token pLDDT (0–100), the PAE matrix, contact probabilities and token chain/residue ids in AlphaFold 3's layout |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
+| `fold_sample<k>.pdb` + its two JSONs | with `--samples=N`, each sample; `fold.pdb` is the best of them |
 | `fold_single_inputs.npy`, `fold_pair_embeddings.npy` | input embedder single (T, Si) and final trunk pair (T, T, C) in FP32 |
 
 ### Optional NumPy arrays
@@ -204,7 +205,7 @@ gate's four cases the int8 trunks fold within 0.011 Å CA RMSD and 0.41 pLDDT of
 
 ## Accuracy
 
-With `--exact`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
+With `--f32`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
 with Synthyra's. The default fast path moves the trunk by 8.2e-4 and pTM in the fourth decimal (6MRR 0.751067 against
 0.750974). On the int8 weights 6MRR folds at 0.70 Å median over eight seeds (0.88 mean). Against deposited structures (the gate's cases, seed 1, on an A100):
 

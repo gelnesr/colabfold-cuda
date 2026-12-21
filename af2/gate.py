@@ -6,8 +6,8 @@
   oracles  - every af2/data-*/ that carries an oracle/ (oracle.py: af3-any-model's JAX AF2 on
              the same features), run in float32 and in --fast: the pair after the first Evoformer block,
              the pair after the stack and the atoms, held to ORACLE_BOUND (below: what each reads, and why
-             the undetermined 1BRS has its own). The data directories are gitignored and built by hand
-             (export_input.mjs + oracle.py), so this arm checks what this machine has.
+             the undetermined 1BRS has its own). For --passes dumps, check the pair and atoms at every
+             pass without a block-0 tap. The data directories are gitignored and built by hand.
   served   - the fold cases again on one resident server a model, as the worker runs it (served.py), each
              held to its own cold fold: what a fresh process cannot see (state one job leaves the next).
   batch    - the fold cases again as one --batch, with a line that cannot be read among them: each held to its
@@ -256,16 +256,27 @@ def oracle_cases():
         if not entry.startswith("data-") or not os.path.isfile(os.path.join(data, "oracle", "model.idx")):
             continue
         meta = open(os.path.join(data, "oracle", "model.idx")).read()
-        passes = len(set(re.findall(r"o/pass(\d+)/", meta))) or 1
-        out.append((entry, data, passes))
+        # --passes=1 also has per-pass outputs instead of the usual layer taps.
+        passes = len(set(re.findall(r"o/pass(\d+)/", meta)))
+        out.append((entry, data, passes or 1, bool(passes)))
     return out
 
 
-def run_oracle(data, passes, weights, fast):
+def run_oracle(data, passes, weights, fast, per_pass=False):
+    os.makedirs(TMP, exist_ok=True)
     cmd = [os.path.join(REPO, "cf-af2"), data, f"--weights={weights}", f"--oracle={data}/oracle",
-           f"--recycles={passes - 1}", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--exact"])
+           f"--recycles={passes - 1}", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--f32"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
+    if per_pass and not p.returncode:
+        # oracle.py --passes exports a pair and coordinates at every pass, without block-0 taps.
+        rms = r"(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)"
+        rows = re.findall(rf"^pass (\d+):\s+pair\s+relRMS {rms}\s+atom37 positions\s+relRMS {rms}$", text, re.M)
+        if [int(i) for i, _, _ in rows] != list(range(passes)):
+            return None, f"expected pair and atom37 errors for all {passes} passes"
+        atoms = max(float(a) for _, _, a in rows)
+        pair = max(float(v) for _, v, _ in rows)
+        return (atoms, pair, None), None
     worst = [float(v) for v in re.findall(r"atom37 positions\s+relRMS ([\d.e+-]+)", text)]
     pair = [float(v) for v in re.findall(r"evoformer pair\s+relRMS ([\d.e+-]+)", text)]
     block0 = [float(v) for v in re.findall(r"evoformer block 0 pair\s+relRMS ([\d.e+-]+)", text)]
@@ -276,14 +287,25 @@ def run_oracle(data, passes, weights, fast):
 
 def main():
     write = "--write" in sys.argv
-    only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
+    selection = [a for a in sys.argv[1:] if a == "--only" or a.startswith("--only=")]
+    if len(selection) > 1 or "--only" in selection:
+        sys.exit("use one --only=<name>[,<name>...]")
+    only = selection[0].split("=", 1)[1].split(",") if selection else None
+    folds = fold_cases()
+    if only:
+        valid = {"folds", "oracles", "served", "batch", "refusals"} | {c[0] for c in folds}
+        if not METAL:
+            valid.add("multi")
+        for name in only:
+            if name not in valid:
+                sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     if METAL and os.path.exists(A100):
         a100 = json.load(open(A100))
         print("A100 baseline: " + ", ".join(f"{k} {v.get('rmsd')} / {v.get('plddt')}" for k, v in sorted(a100.items())))
     failed = 0
-    if not only or "folds" in only or any(c[0] in only for c in fold_cases()):
-        for name, inputs, ref in fold_cases():
+    if not only or "folds" in only or any(c[0] in only for c in folds):
+        for name, inputs, ref in folds:
             if only and "folds" not in only and name not in only:
                 continue
             got, want = run_fold(name, inputs, ref), base.get(name)
@@ -308,18 +330,19 @@ def main():
             print("No af2/data-*/oracle/model.idx found. No oracle comparisons ran. "
                   "For export options, run python3 af2/oracle.py --help in your af3-any-model environment.")
             failed += 1
-        for name, data, passes in cases:
+        for name, data, passes, per_pass in cases:
             weights = os.path.join(HERE, "weights-" + read_model(data))
             for arm, fast in (("f32", False), ("fast", True)):
-                worst, error = run_oracle(data, passes, weights, fast)
+                worst, error = run_oracle(data, passes, weights, fast, per_pass)
                 if error:
                     print(f"{name + ' ' + arm:24s} FAILED: {error}"); failed += 1; continue
                 (atoms, pair, block0) = worst
                 atomBound, pairBound, block0Bound = ORACLE_BOUND_CASE.get((name, arm), ORACLE_BOUND[arm])
-                ok = atoms <= atomBound and pair <= pairBound and block0 <= block0Bound
+                ok = atoms <= atomBound and pair <= pairBound and (per_pass or block0 <= block0Bound)
+                block = "block 0 n/a" if per_pass else f"block 0 {block0:.2e} (bound {block0Bound:.0e})"
                 failed += not ok
                 print(f"{name + ' ' + arm:24s} atoms {atoms:.2e} (bound {atomBound:.0e})  pair {pair:.2e} (bound "
-                      f"{pairBound:.0e})  block 0 {block0:.2e} (bound {block0Bound:.0e})  "
+                      f"{pairBound:.0e})  {block}  "
                       f"{passes} pass{'es' if passes > 1 else ''}  {'ok' if ok else 'FAILED'}", flush=True)
     if not only or "refusals" in only:
         for name, flags, want in refusal_cases():

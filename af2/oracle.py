@@ -1,9 +1,10 @@
 """af3-any-model's JAX AlphaFold 2 on the native port's OWN input: the oracle every CUDA stage is held to.
 
-    <python with af3-any-model> af2/oracle.py af2/data-test59 \
-        --weights af2/weights-model_1_ptm --out af2/data-test59/oracle
+    PYTHONPATH="$REFERENCE/src" python af2/oracle.py af2/data-6mrr \
+        --params "$PARAMS" --reference "$REFERENCE" \
+        --weights af2/weights-model_1_ptm --out af2/data-6mrr/oracle
 
-It reads the features af2/export_input.mjs wrote (pass 0), builds the batch the reference's
+It reads the features cpp/featurise/af2-featurise wrote (pass 0), builds the batch the reference's
 multimer graph reads from exactly those arrays - no featurisation of its own, so a difference is the
 network's - and runs RunModel.apply in float32 (no bfloat16, XLA attention). Stages are tapped by
 running the same network with fewer blocks (the stacked params sliced to match):
@@ -56,6 +57,26 @@ def write_native(path, arrays):
         handle.write("\n".join(lines) + "\n")
 
 
+def exclude_missing_torsions(all_atom):
+    """Zero each template torsion's sine and cosine where its mask is 0, as the native port does.
+
+    A torsion is masked where one of its four atoms is missing: the first residue's pre-omega (no previous
+    residue), the residue after a gap, a chi whose side chain is not resolved. Stock AF2 (monomer, zero_init:
+    placeholder_for_undefined off) still feeds those angles to the template projection - the roundoff of a
+    frame built from padded (0, 0, 0) atoms, which no arithmetic other than JAX's own reproduces. Both sides
+    exclude them instead; the mask itself still goes in. The multimer embedder already multiplies its chi
+    angles by their mask.
+    """
+    original = all_atom.atom37_to_torsion_angles
+
+    def masked(*a, **kw):
+        r = original(*a, **kw)
+        m = r["torsion_angles_mask"][..., None]
+        return dict(r, torsion_angles_sin_cos=r["torsion_angles_sin_cos"] * m,
+                    alt_torsion_angles_sin_cos=r["alt_torsion_angles_sin_cos"] * m)
+    all_atom.atom37_to_torsion_angles = masked
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("input")
@@ -80,6 +101,8 @@ def main():
     jax.config.update("jax_default_matmul_precision", "highest")
     from alphafold3.af2.runner import AF2Runner
     from alphafold3.af2.model import model as af2_model
+    from alphafold3.af2.model import all_atom
+    exclude_missing_torsions(all_atom)
 
     x = read_native(args.input)
     w = read_native(args.weights)
@@ -164,11 +187,9 @@ def main():
         return
 
     if T > 0 and not multimer:      # the monomer template rows' 57 features, as modules.py builds them
-        from alphafold3.af2.model import all_atom
-        ret = all_atom.atom37_to_torsion_angles(aatype=templates["template_aatype"],
-                                                all_atom_pos=templates["template_all_atom_positions"],
-                                                all_atom_mask=templates["template_all_atom_mask"],
-                                                placeholder_for_undefined=False)
+        torsions = jax.jit(all_atom.atom37_to_torsion_angles, static_argnames="placeholder_for_undefined")
+        ret = torsions(templates["template_aatype"], templates["template_all_atom_positions"],
+                       templates["template_all_atom_mask"], placeholder_for_undefined=False)
         feat = np.concatenate([np.eye(22, dtype=np.float32)[np.asarray(templates["template_aatype"])],
                                np.asarray(ret["torsion_angles_sin_cos"]).reshape(T, L, 14),
                                np.asarray(ret["alt_torsion_angles_sin_cos"]).reshape(T, L, 14),
