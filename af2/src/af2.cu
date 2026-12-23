@@ -644,7 +644,31 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     }
     if (check) {
       checkOracle("pLDDT logits", plddtLogits, (size_t)L * 50, "o/full/plddt_logits");
-      checkOracle("PAE logits", paeLogits, pairs * 64, "o/full/pae_logits");
+      if (!AF2_TIGHT) {
+        checkOracle("PAE logits", paeLogits, pairs * 64, "o/full/pae_logits");
+      } else {
+        // Same check as checkOracle, but the tight path never holds the full PAE logits.
+        const std::string key = "o/full/pae_logits";
+        if (!M.has(key)) {
+          printf("  %-28s (no oracle %s)\n", "PAE logits", key.c_str());
+        } else if (M.len(key) != pairs * 64) {
+          printf("  %-28s LENGTH %zu against the oracle's %zu\n", "PAE logits", pairs * 64, M.len(key));
+        } else {
+          const float* ref = M.f(key);
+          double num = 0, den = 0;
+          paeChunked(pairOut, L, [&](const float* logits, size_t r0, size_t rows) {
+            auto h = download(logits, rows * 64);
+            const float* b = ref + r0 * 64;
+            for (size_t i = 0; i < h.size(); ++i) {
+              double e = (double)h[i] - b[i];
+              num += e * e;
+              den += (double)b[i] * b[i];
+            }
+          });
+          double r = std::sqrt(num / std::max(den, 1e-300));
+          printf("  %-28s relRMS %.3e\n", "PAE logits", r);
+        }
+      }
       float* dh = scratch<float>("head.dgramHalf", pairs * 64); float* dg = scratch<float>("head.dgram", pairs * 64);
       linearB(t.pair, "distogram_head/half_logits", -1, dh, pairs, 128, 64);
       symmetriseK<<<blocks(pairs * 64), 256, 0, STREAM>>>(dh, dg, L, 64);
@@ -768,14 +792,14 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
         out += line;
       }
       out += "END\n";
-      writeWhole(base + "pae-" + id + ".u8", host + at[3], pairs);
-      if (at.size() > 4) writeWhole(base + "contacts-" + id + ".u8", host + at[4], pairs);
+      bool whole = writeWhole(base + "pae-" + id + ".u8", host + at[3], pairs);
+      if (at.size() > 4) whole = writeWhole(base + "contacts-" + id + ".u8", host + at[4], pairs) && whole;
       std::string js = "{\"meanPlddt\": " + std::to_string(mean) + ", \"ptm\": " + std::to_string(ptm)
                        + (iptm >= 0 ? ", \"iptm\": " + std::to_string(iptm) : std::string()) + ", \"plddt\": [";
       for (int i = 0; i < L; ++i) { char v[16]; snprintf(v, sizeof v, "%s%.2f", i ? ", " : "", plddt[i]); js += v; }
       js += "]}\n";
-      writeWhole(base + "pass-" + id + ".json", js.data(), js.size());
-      writeWhole(base + "pass-" + id + ".pdb", out.data(), out.size());     // (last: the worker keys on it)
+      whole = writeWhole(base + "pass-" + id + ".json", js.data(), js.size()) && whole;
+      if (whole) writeWhole(base + "pass-" + id + ".pdb", out.data(), out.size());     // (last: the worker keys on it)
     });
   };
   auto settled = [&](int pass) {           // the early stop, after a pass has run

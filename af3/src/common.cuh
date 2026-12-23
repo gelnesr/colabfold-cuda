@@ -314,8 +314,13 @@ inline cudaError_t take(void** p, size_t bytes) {
   return cudaSuccess;
 }
 }  // namespace pages
+// Buffers whose padding rows zeroOnce (diffusion.cuh) has zeroed, by address and size. An address names
+// CONTENTS only until it is given back - the next buffer handed out there, in this job or the next one a
+// resident server folds, holds whatever its last owner wrote - so a give-back forgets it.
+inline LF_TLS std::map<void*, size_t> ZEROED;
 // a scratch buffer given back, whichever way it was made
 inline void scratchFree(void* p) {
+  ZEROED.erase(p);
   if (pages::BUFS.count(p)) pages::giveBack(p); else { CK(cudaFreeAsync(p, STREAM)); ++MEM_GEN; }
 }
 // 🔴 inside a capture, the answer the eager pass last got: a captured pass must choose what its eager pass chose, and
@@ -387,6 +392,22 @@ template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
   ++MEM_GEN;
   cudaError_t e = lfMalloc((void**)p, bytes);
   if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) { cudaGetLastError(); trimPool(); pages::trim(); e = lfMalloc((void**)p, bytes); }
+  return e;
+}
+// ...and for a small buffer kept for the process (a kernel's packed weights, a scale, a counter), first made wherever its kernel first
+// runs, which may be inside a graph capture: there nothing may wait for the device, so only what the pools can give back without one. From
+// the plain cudaMalloc 16 MB was refused with 11 GB idle in the pools: OpenDDE at 2,199 tokens on an L40S, "out of memory"
+template <class P> cudaError_t keptMalloc(P** p, size_t bytes) {
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing == cudaStreamCaptureStatusNone) return devMalloc(p, bytes);
+  ++MEM_GEN;
+  cudaError_t e = lfMalloc((void**)p, bytes);
+  if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) {
+    cudaGetLastError(); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0));
+    for (auto h : pages::IDLE) pages::calls().release(h);
+    pages::IDLE.clear();
+    e = lfMalloc((void**)p, bytes);
+  }
   return e;
 }
 
@@ -1771,6 +1792,13 @@ inline LF_TLS bool TRUNK_PAIR16 = false;
 // OpenDDE's structural pair, held in bf16 on the fast path (structural.cuh) - read by the conditioning a chunk at a time
 inline LF_TLS bool DIFF_PAIR16 = false;
 inline bool parkWorthIt(const char* name, size_t bytes) { return !lever(name, bytes); }   // (kept on the card: the lever's yes)
+// A buffer that may be a pool's or the driver's, given back to whichever it came from. cudaFree takes a pool's too, but the pool then counts
+// it as used for the rest of the process (cudaMemPoolAttrUsedMemCurrent), so its idle pages were missing from every "how much is
+// free": OpenDDE at 2,199 tokens on a 48 GB L40S parked a 7.4 GB pair and had no more room for it
+inline void freeEither(void* p) {
+  CK(lfDeviceSynchronize());
+  CK(cudaFreeAsync(p, STREAM)); CK(cudaStreamSynchronize(STREAM)); ++MEM_GEN;
+}
 inline void parkToHost(float*& dev, size_t bytes) {
   if (PARK_HAVE < bytes) {
     if (PARK_HOST) CK(lfFreeHost(PARK_HOST));
@@ -1782,7 +1810,7 @@ inline void parkToHost(float*& dev, size_t bytes) {
   }
   CK(cudaMemcpyAsync(PARK_HOST, dev, bytes, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  CK(lfFree(dev)); dev = nullptr; ++MEM_GEN;
+  freeEither(dev); dev = nullptr;
 }
 inline void unparkFromHost(float*& dev, size_t bytes) {
   dev = dallocT<float>(bytes / 4);
@@ -2060,27 +2088,45 @@ inline void serveJobs(const std::string& dir, const char* name,
     }
     if (id.empty()) { usleep(2000); continue; }
     std::string base = dir + "/" + id;
+    errno = 0;
     std::ifstream job(base + ".job");
+    const int jobErr = job.is_open() ? 0 : errno;
     std::string input, line; std::getline(job, input);
     std::vector<std::string> flags; while (std::getline(job, line)) if (!line.empty()) flags.push_back(line);
-    job.close(); unlink((base + ".job").c_str());
+    job.close();
+    // a job is this server's once its file is removed: one left in place would be folded again and again, ahead of every other. (Gone
+    // already: its client took it back, or another server has it.) A job that cannot be read or removed ends the server, by name
+    const int takeErr = jobErr ? jobErr : unlink((base + ".job").c_str()) != 0 ? errno : 0;
+    if (takeErr == ENOENT) continue;
+    if (takeErr) {
+      fprintf(stderr, "Error: cannot %s %s.job: %s\n", jobErr ? "read" : "remove", base.c_str(), strerror(takeErr));
+      lfdone::path = base + ".done"; lfExit(1);
+    }
     if (input == "quit") { printf("%s: stopped\n", name); return; }
     fflush(stdout); fflush(stderr);
     int code;
+    // (a job whose log cannot be written is not folded: it would report success with nothing said)
+    auto noLog = [&] { fprintf(stderr, "Error: cannot write %s.log: %s\n", base.c_str(), strerror(errno)); return 1; };
     lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
     SHORT_PAIR_OWN = 0;                // (every port: a job's own room, never its predecessor's - shortPair)
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
-      lfio::log = fopen((base + ".log").c_str(), "w");
-      code = fold(input, flags);
-      fclose(lfio::log); lfio::log = nullptr;
+      if (FILE* log = fopen((base + ".log").c_str(), "w")) {
+        lfio::log = log;
+        code = fold(input, flags);
+        fclose(log); lfio::log = nullptr;
+      } else code = noLog();
       CK(cudaStreamSynchronize(STREAM));    // (its own stream: a device-wide sync would wait on the other threads' folds)
     } else {
-      int saved = dup(1), savedErr = dup(2), log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      dup2(log, 1); dup2(log, 2); close(log);
-      lfdone::log = base + ".log"; lfdone::console = savedErr;
-      code = fold(input, flags);
-      lfdone::console = -1;
-      fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
+      const int log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (log < 0) code = noLog();
+      else {
+        int saved = dup(1), savedErr = dup(2);
+        dup2(log, 1); dup2(log, 2); close(log);
+        lfdone::log = base + ".log"; lfdone::console = savedErr;
+        code = fold(input, flags);
+        lfdone::console = -1;
+        fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
+      }
       CK(lfDeviceSynchronize());
     }
     lfdone::path.clear();
@@ -2886,9 +2932,16 @@ inline bool framesDirReady(const std::string& dir) {
   }
   return true;
 }
-inline void writeWhole(const std::string& path, const void* data, size_t bytes) {
-  FILE* f = fopen((path + ".tmp").c_str(), "wb"); fwrite(data, 1, bytes, f); fclose(f);
-  rename((path + ".tmp").c_str(), path.c_str());
+// a frame a page watches for, whole or not there at all: one that cannot be written is said and left out, and the fold goes on
+inline bool writeWhole(const std::string& path, const void* data, size_t bytes) {
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  bool ok = f && fwrite(data, 1, bytes, f) == bytes;
+  int why = errno;
+  if (f && fclose(f) != 0) { if (ok) why = errno; ok = false; }
+  if (ok && rename(tmp.c_str(), path.c_str()) != 0) { why = errno; ok = false; }
+  if (!ok) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(why)); if (f) unlink(tmp.c_str()); }
+  return ok;
 }
 // a square matrix as the confidence files write it - rows "[a, b, ...]" joined by ",\n  ", two decimals - into j
 // (std::to_chars's fixed precision rounds as "%.2f" does; a fprintf a number was 27 ms of a 261 x 261 matrix)

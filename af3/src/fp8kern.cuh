@@ -617,7 +617,7 @@ __global__ void __launch_bounds__(WM * 64, WM == 4 ? 2 : 1) pairTransition8K(flo
         *reinterpret_cast<unsigned short*>(Hs + swH(wm * 16 + g + 8, c)) = __nv_cvt_float2_to_fp8x2(hi, __NV_SATFINITE, __NV_E4M3);
       }
     }
-    asm volatile("bar.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
+    asm volatile("barrier.cta.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
     if constexpr (SWIGLU) {
       // the second GEMM on f16 MMAs: the chunk's 32 k as two k16 steps, this warp's 64 columns as 8 n-tiles
       const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;

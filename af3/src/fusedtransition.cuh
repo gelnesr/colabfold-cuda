@@ -531,7 +531,7 @@ __global__ void __launch_bounds__(WM * 64) fusedTransitionSplitK(float* __restri
       *reinterpret_cast<half2*>(Hs + (wm * 16 + g) * LDH + c) = __floats2half2_rn(fmaxf(ha[nt][0] + bb0, 0.f), fmaxf(ha[nt][1] + bb1, 0.f));
       *reinterpret_cast<half2*>(Hs + (wm * 16 + g + 8) * LDH + c) = __floats2half2_rn(fmaxf(ha[nt][2] + bb0, 0.f), fmaxf(ha[nt][3] + bb1, 0.f));
     }
-    asm volatile("bar.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
+    asm volatile("barrier.cta.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
 #pragma unroll
     for (int t = 0; t < NC / 16; ++t) {
       uint32_t pa[4];
@@ -628,7 +628,8 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
 // biases); false if the shape is not this kernel's or the device cannot hold its blocks
 // whether fusedTransitionRaw has a form for this shape on this device (the two-tile form, else the one-tile at 4 warps)
 inline bool fusedTransitionFits(size_t rows, int C, int I) {
-  if (C == 64) return (I % 16 == 0) && fitsSmem((size_t)16 * 4 * (64 + 8) * 2 + 2 * ftStage<64, 16, true>());
+  // (64: priced as the SwiGLU form, 21 KB, the larger of the two)
+  if (C == 64) return (I % 16 == 0) && fitsSmem((size_t)16 * 4 * (64 + 8) * 2 + 2 * ftStage<64, 16>());
   if (C != 128 || I % FT_NC) return false;
   if ((rows + 127) / 128 >= MIN_BLOCKS && fitsSmem((size_t)128 * (128 + 8) * 2 + 2 * ftStage<128, 16>())) return true;
   return fitsSmem((size_t)16 * 4 * (128 + 8) * 2 + 2 * ftStage<128>());
@@ -682,6 +683,10 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   return true;
 }
 inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::string& pre) {
+  // (64 channels - the MSA's and the templates' transition: the one-tile form, on every card with cp.async)
+  if (C == 64 && !PAIR16 && ccMajor() >= 8)
+    return fusedTransitionRaw<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                                     Wh(pre + ".transition1"), Wh(pre + ".transition2"));
   if (C != 128 || I % FT_NC) return false;
   // a B200: the AF3 form on tcgen05 (pair_tc5.cuh)
   if (ptc::transTcRun(PAIR16, x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),

@@ -581,7 +581,7 @@ inline void usePair16(Trunk& t, bool on) {
   if ((on != t.p16 || !t.pair) && sharded(t)) { fprintf(stderr, "a sharded pair stays bf16\n"); lfExit(1); }
   if (on != t.p16 || !t.pair) {
     const bool shared = mg::splitting(t.pair);     // (several GPUs: the shared pair has f32's room, and is kept)
-    if (t.pair && !shared) { CK(cudaFree(t.pair)); ++MEM_GEN; }
+    if (t.pair && !shared) freeEither(t.pair);
     if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); ++MEM_GEN; t.prevPair = nullptr; }
     if (!shared) t.pair = on ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(pc)) : dalloc(pc);
     t.p16 = on;
@@ -611,6 +611,12 @@ __global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
+// The MSA stack's activations, Smax x n x Cm in f32 (a native draw's S changes pass to pass): each pass embeds them afresh (embed) and nothing after the trunk reads them, so they
+// come from the pool and go back when the passes are done. Held to the fold's end they were its largest tensor where a model reads its
+// whole alignment: Mol-1 at 2,199 tokens with 15,569 rows, 26.3 GB beside a confidence head that was then refused 2.2 on a 48 GB L40S
+inline void trunkMsa(Trunk& t) { if (!t.msa) t.msa = poolAlloc((size_t)t.Smax * t.n * t.Cm); }
+// (freeEither waits for the free: one still queued is "used" when the next decision asks what is free, and that answer is kept)
+inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { freeEither(t.msa); t.msa = nullptr; } }
 inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr) {
   Trunk t{};
   t.n = (int)M.meta("batch.tokens");
@@ -685,7 +691,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
     CK(cudaMemsetAsync(t.pair, 0, slab, STREAM));
   } else {
   t.pair = pairAlloc(); t.single = dalloc((size_t)t.n * t.Cs);
-  t.msa = dalloc((size_t)t.S * t.n * t.Cm);
+  trunkMsa(t);
   // on a card short of room the recycled pair is the pair itself, re-embedded in place (embed): no second
   // pair-sized tensor - 9 GB at 4192 tokens - and the first pass starts from a zeroed pair
   t.inPlaceRecycle = shortPair(pairs, t.C);
@@ -791,9 +797,10 @@ inline void freeTrunk(Trunk& t) {
     for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) CK(cudaFreeHost(p));
     if (t.hostPaired) { CK(cudaFreeHost(t.hostPaired)); t.hostPaired = nullptr; }
   }
-  for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.msa, (void*)t.targetFeat, (void*)t.pairMask,
+  releaseTrunkMsa(t);
+  for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.targetFeat, (void*)t.pairMask,
                   (void*)t.prevSingle})
-    if (p) { CK(cudaFree(p)); ++MEM_GEN; }
+    if (p) freeEither(p);
   t = Trunk{};
 }
 

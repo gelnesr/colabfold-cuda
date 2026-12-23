@@ -6,7 +6,9 @@
 //                                                                              lm/esmc*.bin.zst, read as published)
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] ...   (a float32 export in model.idx/model.bin, for the oracles)
 #include "../../cpp/featurise/standalone_api.h"
+#include "../../cpp/featurise/run_flags.h"
 #include "inference.cuh"
+#include "run_policy.h"
 #include "../../plm/export.cuh"
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
@@ -79,7 +81,7 @@ static std::string writeWarmInput(int T, int A) {
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
 static LF_TLS bool saveEmbeddings = false, embeddingsOnly = false;
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
-              int passes = 0; InferenceOptions options; bool savePlm = false; bool seedGiven = false;     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
+              int passes = 0; InferenceOptions options; bool savePlm = false; bool seedGiven = false;     // (--passes=N: the trunk's passes; 0 defaults to RUN_DEFAULT_PASSES=21 on released Parcae models, or meta/loops + 1 on experimental models and --oracle)
               int samples = 1; };   // (--samples=N: diffusion samples from the one trunk, foldInput)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
 // prediction (frame-SSSS-NNNN.pdb), written through common.cuh's AsyncTap so the fold does not wait for them
@@ -103,11 +105,13 @@ __global__ void contactsK(const float* logits, const int* contactBins, float* ou
   for (int b = 0; b < bins; ++b) { float w = expf(l[b] - mx); total += w; if (b < contactBins[ij]) near += w; }
   out[ij] = near / fmaxf(total, 1e-30f);
 }
-// --defaults: the run settings biohub's own ESMFold2Processor.fold (esm 3.5.0) folds with, whichever checkpoint it loads:
-// num_loops 20 - 21 trunk passes, where the bundle's meta/loops gives 4 - and 200 sampler steps, which is already the
-// default here (sampler.cuh). Its MSA depth 1024 and 10% column mask (msa.cuh, each pass its own row draw) and its
-// lm_dropout 0.3 (trunk.cuh, EF2_FOLD_LM_DROPOUT) are this port's defaults
-constexpr int RUN_DEFAULT_PASSES = 21;
+// Biohub's ESMFold2Processor.fold (esm 3.5.1) runs num_loops=20 (21 trunk passes), 200 sampler steps (sampler.cuh),
+// MSA depth 1024 with 10% column mask (msa.cuh, each pass its own row draw), and lm_dropout 0.3 (trunk.cuh,
+// EF2_FOLD_LM_DROPOUT) on released Parcae models. Synthyra's experimental small models (!parcae, 600M/300M) default
+// to their checkpoint meta/loops + 1 (4 passes) and meta/lmDropout (0). --defaults remains accepted as an alias,
+// and --oracle checks keep the bundle's meta/loops + 1 seam count unless --passes=N overrides it.
+using ef2_policy::RUN_DEFAULT_PASSES;
+using ef2_policy::resolveTrunkPasses;
 static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   const std::string& oracle = o.oracle; const std::string& out = o.out;   // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
   uint64_t seed = o.seedGiven || !M.has("job.seed") ? o.seed : (uint64_t)M.meta("job.seed");
@@ -132,7 +136,17 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       return 1;
     }
   }
-  if (opts.lmDropout < 0) opts.lmDropout = EF2_FOLD_LM_DROPOUT;
+  // an alignment handed to a model that reads none - the experimental tier (ef2-fast-600m/300m): no MSA encoder and its
+  // profile and deletion features off (meta/msaFeatures 0) - is refused, not dropped. The featuriser refuses it when
+  // --weights names the checkpoint; this is the export made without (Synthyra's own fold() rejects ProteinInput.msa)
+  if (!warm && !hasMsaEncoder() && M.has("meta/msaFeatures") && M.meta("meta/msaFeatures") == 0 &&
+      M.has("meta/msa_depth") && (int)M.meta("meta/msa_depth") > 1) {
+    fprintf(stderr, "this model folds from the sequence alone (it reads no alignment), and the input carries %d alignment rows\n",
+            (int)M.meta("meta/msa_depth"));
+    return 1;
+  }
+  opts.lmDropout = opts.resolvedLmDropout(
+      parcaeRecycle(), M.has("meta/lmDropout") ? M.meta("meta/lmDropout") : 0.0, EF2_FOLD_LM_DROPOUT);
   // --samples=N: N diffusion samples from the one trunk. Sample k is the sampler from seed + (k << 32), so sample 0 is
   // the one-sample fold bit for bit; each is scored by the whole confidence head (below), the best written as --out
   const int NSAMP = warm ? 1 : o.samples;
@@ -376,7 +390,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   t0 = std::chrono::steady_clock::now();
   // --profile times the trunk's kernels
   if (profile) { prof::init(); prof::start(); }
-  const int passes = o.passes > 0 ? o.passes : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
+  const int passes = resolveTrunkPasses(
+      o.passes, !oracle.empty(), warm, M.has("meta/loops"),
+      M.has("meta/loops") ? (int)M.meta("meta/loops") : 0, parcaeRecycle());
   if (split) {
     const int world = mg::WORLD;
     // (the language model's freed scratch handed back to the device first: its attention scores, 20 GB at 16,549 tokens,
@@ -680,12 +696,8 @@ static bool inputsWindowFlag(const char* f) {
   INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30;
   return true;
 }
-// --samples=N, 1 <= N <= 64
-static bool samplesFlag(const char* v, int& n) {
-  char* end = nullptr; const long k = strtol(v, &end, 10);
-  if (!*v || *end || k < 1 || k > 64) { fprintf(stderr, "--samples=N takes 1 <= N <= 64\n"); return false; }
-  n = (int)k; return true;
-}
+// --samples=N, 1 <= N <= 64, and --seed=N: read strictly (cpp/featurise/run_flags.h)
+static bool samplesFlag(const char* v, int& n) { return lf::samplesFlag(v, n, 64); }
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb]\n"); return 1; }
   InferenceOptions options;
@@ -712,7 +724,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
-    else if (!strncmp(argv[i], "--seed=", 7)) { seed = strtoull(argv[i] + 7, nullptr, 10); seedGiven = true; }
+    else if (!strncmp(argv[i], "--seed=", 7)) { if (!lf::seedFlag(argv[i] + 7, seed)) return 1; seedGiven = true; }
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
@@ -762,16 +774,13 @@ static int foldMain(int argc, char** argv) {
       // (af3-any-model's int8 form of a blob - <name>.int8.bin.zst, as the AF3 lineage's - holds the same records
       // quantised with a scale each, which the loader decodes on the device: the same walk)
       if (base.size() > 5 && !base.compare(base.size() - 5, 5, ".int8")) base.resize(base.size() - 5);
-      // (ESMFold2.1's blobs are 2.0's records with a retrained confidence head, so they read through 2.0's walks)
-      const std::vector<std::string>* walk = base == "esmfold2" || base == "esmfold2_1" ? &walk_esmfold2()
-                                           : base == "esmfold2_fast" || base == "esmfold2_1_fast" ? &walk_esmfold2_fast() : nullptr;
-      const bool small = base == "esmfold2_lm600m" || base == "esmfold2_lm300m";
-      if (!walk && !small) {
+      // (ESMFold2.1's blobs keep 2.0's records with a retrained confidence head and 2.1's num_loops=20 / samplerSteps=68)
+      if (!is_known_esmfold2_base(base)) {
         fprintf(stderr, "%s: no weight walk for %s (esmfold2, esmfold2_fast, esmfold2_1, esmfold2_1_fast, esmfold2_lm600m, esmfold2_lm300m)\n", foldBundle.c_str(), base.c_str());
         return 1;
       }
-      M.loadBundle(foldBundle, "", [walk, small, base](const std::map<std::string, std::vector<long long>>& shapes) {
-        return small ? walk_esmfold2_small(shapes, base == "esmfold2_lm600m") : *walk;
+      M.loadBundle(foldBundle, "", [base](const std::map<std::string, std::vector<long long>>& shapes) {
+        return walk_esmfold2_for_base(base, shapes);
       });
     }
     M.loadBundle(esmcBundle, "c", nullptr, "esmc/blocks/");
@@ -780,7 +789,7 @@ static int foldMain(int argc, char** argv) {
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   auto tCtx = std::chrono::steady_clock::now();
-  if (defaults && passes == 0) passes = RUN_DEFAULT_PASSES;
+  passes = resolvedDefaultPasses(passes, defaults, parcaeRecycle(), RUN_DEFAULT_PASSES);
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null")) {
     fprintf(stderr, "--save-plm-embeddings requires one local ESMFold2 job\n");
     return 1;
@@ -848,7 +857,7 @@ static int foldMain(int argc, char** argv) {
       bool jobDefaults = false, jobPasses = false;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
-        else if (!f.compare(0, 7, "--seed=")) { j.seed = strtoull(f.c_str() + 7, nullptr, 10); j.seedGiven = true; }
+        else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, j.seed)) return 1; j.seedGiven = true; }
         else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (f == "--defaults") jobDefaults = true;
@@ -871,7 +880,7 @@ static int foldMain(int argc, char** argv) {
           return 1;
         }
       }
-      if (jobDefaults && !jobPasses) j.passes = RUN_DEFAULT_PASSES;
+      if (jobDefaults && !jobPasses) j.passes = resolvedDefaultPasses(0, true, parcaeRecycle(), RUN_DEFAULT_PASSES);
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
       M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)

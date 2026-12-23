@@ -877,7 +877,7 @@ inline bool ready() {
     CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
     on = 0;
     if (major == 10 && minor == 0) {
-      int* d; CK(cudaMalloc(&d, sizeof(int))); CK(cudaMemset(d, 0, sizeof(int)));
+      int* d; CK(keptMalloc(&d, sizeof(int))); CK(cudaMemset(d, 0, sizeof(int)));
       probeK<<<1, 1>>>(d); CK(cudaGetLastError());
       CK(cudaMemcpy(&on, d, sizeof(int), cudaMemcpyDeviceToHost)); CK(cudaFree(d));
     }

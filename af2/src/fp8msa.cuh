@@ -338,7 +338,7 @@ __global__ void __launch_bounds__(WM * 64, 1) transition8K(float* __restrict__ x
       *reinterpret_cast<unsigned short*>(Hs + swH(wm * 16 + g, c)) = __nv_cvt_float2_to_fp8x2(lo, __NV_SATFINITE, __NV_E4M3);
       *reinterpret_cast<unsigned short*>(Hs + swH(wm * 16 + g + 8, c)) = __nv_cvt_float2_to_fp8x2(hi, __NV_SATFINITE, __NV_E4M3);
     }
-    asm volatile("bar.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
+    asm volatile("barrier.cta.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
     uint32_t pa[4];
     ldsm4(pa, Hs + swH(wm * 16 + (lane & 15), (lane >> 4) * 16));
 #pragma unroll

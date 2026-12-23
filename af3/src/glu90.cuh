@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params
     const float2 s0 = r < p.rows ? p.stats[r] : make_float2(0.f, 0.f);
     const float2 s1 = r + 8 < p.rows ? p.stats[r + 8] : make_float2(0.f, 0.f);
     if (t == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
 #pragma unroll
     for (int j = 0; j < HN / 8; ++j) {
       const int c = 8 * j + 2 * (l % 4);
@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params
       *reinterpret_cast<uint32_t*>(half_ + (rl + 8) * 64 + c % 64) = pack_bf16(h[2], h[3]);
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
     if (t == 0) {
       const int hcol = (n0 / BN) * HN, row = m0;
       tma_store3(&p.tm_o, outs, hcol, row);              // (rows past the end are clipped by the map)

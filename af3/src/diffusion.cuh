@@ -35,12 +35,14 @@ __global__ void concatK(const float* a, int wa, const float* b, int wb, float* o
   out[t] = c < wa ? a[(size_t)r * wa + c] : b[(size_t)r * wb + (c - wa)];
 }
 // out[r] = [a[r] | b[r]] with zero columns at p0 and p1 (-1: none) of the padded row
-__global__ void concatPadK(const float* a, int wa, const float* b, int wb, float* out, int rows, int p0, int p1) {
-  int w = wa + wb + (p0 >= 0) + (p1 >= 0);
+// [a | b] with a column inserted at p0 and at p1 (-1: none): zero, or with `tail` (2) b's last two columns, which then
+// take no place of their own
+__global__ void concatPadK(const float* a, int wa, const float* b, int wb, float* out, int rows, int p0, int p1, int tail = 0) {
+  int w = wa + wb + (p0 >= 0) + (p1 >= 0) - tail;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)rows * w) return;
   int r = (int)(t / w), c = (int)(t % w);
-  if (c == p0 || c == p1) { out[t] = 0.f; return; }
+  if (c == p0 || c == p1) { out[t] = tail ? b[(size_t)r * wb + wb - tail + (c == p1)] : 0.f; return; }
   int src = c - (p0 >= 0 && c > p0) - (p1 >= 0 && c > p1);
   out[t] = src < wa ? a[(size_t)r * wa + src] : b[(size_t)r * wb + (src - wa)];
 }
@@ -307,15 +309,17 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
       if (chai) pairFinalNorm(DCACHE.pair, pairs);
     }
     // [trunk single | target_feat]; the openfold3 lineage pads two always-zero columns (unknown DNA,
-    // after the restype and the profile blocks) - free before a linear, not before this LayerNorm
-    bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna");
-    int sw = Cst + F + (pad ? 2 : 0);
+    // after the restype and the profile blocks) - free before a linear, not before this LayerNorm. Under
+    // targetDnClass target_feat carries those two itself, at its end (columns 447, 448), and they fill the pads
+    bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna"), dn = M.flag("trunk.dialect.targetDnClass");
+    if (dn && (!pad || F != 449)) { fprintf(stderr, "single conditioning: a DNA-unknown target_feat is 449 wide into two padded columns, not %d%s\n", F, pad ? "" : " unpadded"); lfExit(1); }
+    int sw = Cst + F + (pad && !dn ? 2 : 0);
     if (lenW(P + ".singleCondInitialNormScale") != (size_t)sw) {
       fprintf(stderr, "single conditioning: the LayerNorm is %zu wide, the features %d\n", lenW(P + ".singleCondInitialNormScale"), sw); lfExit(1);
     }
     float* f1 = scratch<float>("dc.f1", (size_t)n * sw);
     concatPadK<<<blocks((size_t)n * sw), 256, 0, STREAM>>>(trunkSingle, Cst, targetFeat, F, f1, n,
-                                                          pad ? Cst + 31 : -1, pad ? Cst + 63 : -1);
+                                                          pad ? Cst + 31 : -1, pad ? Cst + 63 : -1, dn ? 2 : 0);
     float* f1n = scratch<float>("dc.f1n", (size_t)n * sw);
     layerNormSlow(f1, f1n, n, sw, W(P + ".singleCondInitialNormScale"), Wopt(P + ".singleCondInitialNormOffset"));
     DCACHE.singleBase = scratch<float>("dc.singleBase", (size_t)n * Cs);
@@ -365,12 +369,16 @@ layerNormPlainK(const float* __restrict__ in, TO* __restrict__ out, size_t rows,
 // row count rounded up to 16 (a fixed rule, not a timed one: the kernel picked must not depend on a
 // run's timing, or neither would the output). The padding rows compute values nobody reads.
 inline size_t padRows16(size_t M) { return (M + 15) / 16 * 16; }
-// a scratch buffer's padding rows zeroed when first seen (finite values in, finite out)
+// a scratch buffer's padding rows zeroed when first seen (finite values in, finite out). Seen means seen
+// since its address was last handed out: scratchFree forgets one address, and any give-back of scratch -
+// every phase of every fold ends in one - forgets them all, since a buffer not freed through scratchFree
+// (a shared slot, a stage's own) may come back at a remembered address holding another stage's data.
 inline void zeroOnce(void* p, size_t bytes) {
-  static LF_TLS std::map<void*, size_t> seen;
-  auto it = seen.find(p);
-  if (it != seen.end() && it->second >= bytes) return;
-  CK(cudaMemsetAsync(p, 0, bytes, STREAM)); seen[p] = bytes;
+  static LF_TLS uint64_t gen = 0;
+  if (gen != SCRATCH_RELEASES) { ZEROED.clear(); gen = SCRATCH_RELEASES; }
+  auto it = ZEROED.find(p);
+  if (it != ZEROED.end() && it->second >= bytes) return;
+  CK(cudaMemsetAsync(p, 0, bytes, STREAM)); ZEROED[p] = bytes;
 }
 template <class TO>
 __global__ void __launch_bounds__(256, 6)
@@ -991,14 +999,17 @@ inline void prepareTransformer(const float* pairCond, int n) {
     // (what is held counts toward what is needed only for what the need includes: a streamed preparation's pn16 is
     // handed in, not part of the need, and counting it admitted 12.2 GB of biases that did not fit at 6,916 tokens)
     for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh") || (!given && k == "dt.pn16")) held += v.second;
-    auto fits = [&](size_t need) { return lever("diff.biasesHeld", need > held ? need - held : 0); };
-    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * 2) ? nSB : 0;
-    if (kept < nSB) while (kept + 1 < nSB && fits((size_t)(kept + 2) * sbBytes + pnBytes)) ++kept;   // kept + the shared set
+    // (each count its own lever: a lever declined stays declined for the fold, and under one name the first "no", to all of them, answered
+    // for every smaller count: none was kept where most fitted - CZ)
+    auto fits = [&](size_t need, const char* tier) {
+      return lever((std::string("diff.biasesHeld") + tier).c_str(), need > held ? need - held : 0); };
+    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * 2, "") ? nSB : 0;
+    if (kept < nSB) while (kept + 1 < nSB && fits((size_t)(kept + 2) * sbBytes + pnBytes, std::to_string(kept + 2).c_str())) ++kept;   // kept + the shared set
     bool lazy = kept < nSB;
     // at the card's limit even one super block's set does not fit beside the f16 pair: one block's set, made as the step
     // reaches each block - the f16 pair read four times a super block where it was read once, so only there (AF3's
     // fused shape: 128 channels, 4 blocks of 16 heads)
-    tc.oneBlock = lazy && kept == 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes);
+    tc.oneBlock = lazy && kept == 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes, "1");
     if (given || lazy) {
       // the LayerNorm'd pair kept in f16 (half the f32 pair it is made from); with `lazy`, biases for one
       // super block at a time, made as the step reaches it - 24 blocks' biases held were 768 bytes a pair,
