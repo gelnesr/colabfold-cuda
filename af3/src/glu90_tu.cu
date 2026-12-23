@@ -44,8 +44,9 @@ void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream) {
   }
 }
 
-void tu_launchFp8Up(bool out8, Params8& p, size_t rows, int sms, cudaStream_t stream) {
+void tu_launchFp8Up(bool out8, int C, Params8& p, size_t rows, int sms, cudaStream_t stream) {
   gStream = stream;
+  p.halfLast = LF_GLU_KTAIL && (C % F8_KC) == 64;   // (set here, so a stale caller cannot link: KITE)
   if (out8) launchFp8Up<true>(p, rows, sms);
   else      launchFp8Up<false>(p, rows, sms);
 }
