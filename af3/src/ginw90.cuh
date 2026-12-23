@@ -7,6 +7,9 @@
 #include "tu_common.cuh"
 
 namespace ginw90 {
+#ifndef LF_GIN_KTAIL
+#define LF_GIN_KTAIL 1
+#endif
 
 constexpr int BM = 128, BN = 128, BK = 128;
 constexpr int NCWG = 2, NTHR = 128 * (NCWG + 1);
@@ -202,6 +205,14 @@ GW90_DEVI void chunk256s8(float (&acc)[128], uint64_t da, uint64_t db) {
   mma256s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
   mma256s8<64, 64, 1>(acc, alo, ahi, blo, bhi);
   mma256s8<96, 96, 1>(acc, alo, ahi, blo, bhi);
+}
+// (the K tail of a C % 128 == 64 width - Mol-1's 320 and 448: sX's upper 64 channels of the last slab are stored as zeros
+//  and the W boxes past C are TMA zero fill, so offsets 64 and 96 add exact zeros; skipped - KITE)
+GW90_DEVI void chunk256s8Half(float (&acc)[128], uint64_t da, uint64_t db) {
+  const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
+  const uint32_t blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+  mma256s8<0,  0,  1>(acc, alo, ahi, blo, bhi);
+  mma256s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
 }
 template <int OA, int OB, int SD>
 GW90_DEVI void mma16s8(float (&d)[8], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
@@ -947,7 +958,10 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
         const int s = w % NSL8_256, ps = (w - 1) % NSL8_256;
         mbar_wait(wFull + s, (w / NSL8_256) & 1);
         wgmma_fence();
-        chunk256s8<0>(a, smem_desc128(sX_u + (uint32_t)(kc * 16384 + cw * 8192)), smem_desc128(sW_u + (uint32_t)(s * SLOT8_256)));
+        if (LF_GIN_KTAIL && (C % 128) == 64 && kc == KC - 1)
+          chunk256s8Half(a, smem_desc128(sX_u + (uint32_t)(kc * 16384 + cw * 8192)), smem_desc128(sW_u + (uint32_t)(s * SLOT8_256)));
+        else
+          chunk256s8<0>(a, smem_desc128(sX_u + (uint32_t)(kc * 16384 + cw * 8192)), smem_desc128(sW_u + (uint32_t)(s * SLOT8_256)));
         wgmma_commit();
         wgmma_wait1();
         __syncwarp();
