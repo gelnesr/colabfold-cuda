@@ -497,6 +497,15 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   static const bool hopper = hopperKernels();
   if (!env || !hopper || (np & 15) || (ldA & 15) || (ldC & 7) || (csA & 15) || (csC & 7) || ldA < np || ldC < np) return false;
   if (env == 3 && C > 128) return false;
+#ifndef LF_TC8_LT_MOL1
+#define LF_TC8_LT_MOL1 1
+#endif
+  // (GENIE: Mol-1's 320- and 448-channel contractions on planes up to 528 go to cuBLASLt (fp8GemmTN, its timed pick) - the same
+  // bytes, and faster in the fold. H100 SXM, f8a, fold timer, calls 2-3, A B B A, one binary with the kernel on | off: 200 tokens
+  // (contractK) 1251 -> 1235 / 1256 -> 1244 ms on two cards; 400 (contract528K) 3851 -> 3827 / 3856 -> 3836; 450 4942 -> 4912;
+  // 500 5930 -> 5920; 250 level (+4), and every cif byte-identical. 544 (contract544NK) still wins (530: 6332 against 6347) and
+  // stays, as do all other channel counts, which were not measured. LF_TC8_LT_MOL1=0: the kernels as before)
+  if (LF_TC8_LT_MOL1 && (C == 320 || C == 448) && np <= 528) return false;
   static const int sms = [] {
     int dev = 0, s = 114;
     CK(cudaGetDevice(&dev));
