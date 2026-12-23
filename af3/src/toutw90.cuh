@@ -9,6 +9,9 @@
 // Hits 75-86% of H100 PCIe's 1,940 GB/s HBM2e SOL (138 us C=384 / 191 us C=512 at L=261), 0 C751x warnings.
 // AF3_TOUTW90=0 disables (triangleOutK); =1 FP8 e4m3 (default); =2 exact FP16.
 #pragma once
+#ifndef LF_TOUT_PR   // (8-bit output: the product slabs in a ring as deep as the bytes phase C will later use allow; 0 = two, the control)
+#define LF_TOUT_PR 1
+#endif
 #ifndef LF_TRI_KTAIL   // (Mol-1's 320/448: the zero-fill half of the last 128-channel block skipped; 0 = the full block, the control)
 #define LF_TRI_KTAIL 1
 #endif
@@ -1591,6 +1594,18 @@ toutW90Fp8K(const __grid_constant__ Params p) {
   uint64_t* bP  = reinterpret_cast<uint64_t*>(sm + BAR_O);
   uint64_t* bW  = bP + 2;
   uint64_t* bTP = bW + W_RING;
+  // (the product ring: slots 0-1 at sProd, the rest past phase A's own bytes and below BAR_O - which phase C's weights,
+  // gate and pair take only after the last slab is read)
+  constexpr int PA_END = (A_BYTES + 16384 + 2 * C * 4 + 1023) / 1024 * 1024;
+  constexpr int NXS = LF_TOUT_PR ? (BAR_O - PA_END) / 8192 : 0;
+#ifndef LF_TOUT_PRMAX
+#define LF_TOUT_PRMAX 16
+#endif
+  constexpr int NP0 = 2 + NXS < NSL ? 2 + NXS : NSL;
+  constexpr int NP = NP0 < LF_TOUT_PRMAX ? NP0 : (LF_TOUT_PRMAX < 2 ? 2 : LF_TOUT_PRMAX);
+  static_assert(NP >= 2 && 6 + (NP - 2) <= 16, "toutW90Fp8K product ring barriers");
+  uint8_t* sPX = sm + PA_END;
+  uint64_t* bX = bTP + 1;
 
   const int tid = threadIdx.x, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int m = lane >> 3, r8 = lane & 7, g = lane >> 2, q = lane & 3;
@@ -1604,9 +1619,15 @@ toutW90Fp8K(const __grid_constant__ Params p) {
 #pragma unroll
     for (int s = 0; s < W_RING; ++s) { mbar_init(bW + s, 1); }
     mbar_init(bTP, 1);
+#pragma unroll
+    for (int s = 2; s < NP; ++s) { mbar_init(bX + (s - 2), 1); }
     fence_barrier_init();
     mbar_expect(bP + 0, 8192); tma_load_3d(sProd,        &p.mprod, bP + 0, myJ0, myI, 0);
     mbar_expect(bP + 1, 8192); tma_load_3d(sProd + 8192, &p.mprod, bP + 1, myJ0, myI, 64);
+#pragma unroll
+    for (int s = 2; s < NP; ++s) {
+      mbar_expect(bX + (s - 2), 8192); tma_load_3d(sPX + (s - 2) * 8192, &p.mprod, bX + (s - 2), myJ0, myI, s * 64);
+    }
   }
   __syncthreads();
 
@@ -1615,9 +1636,9 @@ toutW90Fp8K(const __grid_constant__ Params p) {
   float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
   for (int sl = 0; sl < NSL; ++sl) {
-    const int cur = sl & 1, ph = (sl >> 1) & 1;
-    mbar_wait(bP + cur, ph);
-    const uint32_t slabP = sP_u + (uint32_t)(cur * 8192);
+    const int cur = sl % NP, ph = (sl / NP) & 1;
+    mbar_wait(cur < 2 ? bP + cur : bX + (cur - 2), ph);
+    const uint32_t slabP = cur < 2 ? sP_u + (uint32_t)(cur * 8192) : smem_u32(sPX) + (uint32_t)((cur - 2) * 8192);
     const uint32_t slabA = sA_u + (uint32_t)(sl * 8192);
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
@@ -1634,11 +1655,14 @@ toutW90Fp8K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
-    __syncthreads();
-    if (tid == 0 && sl + 2 < NSL) {
-      mbar_expect(bP + cur, 8192);
-      tma_load_3d(sProd + cur * 8192, &p.mprod, bP + cur, myJ0, myI, (sl + 2) * 64);
+    if (sl + NP < NSL) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
+    __syncthreads();   // (kept with no refill left too: without it ptxas serialises phase C's wgmma at 320 - C7511 - and the kernel is 1% slower)
+    if (sl + NP < NSL) {
+      if (tid == 0) {
+        uint64_t* bc = cur < 2 ? bP + cur : bX + (cur - 2);
+        mbar_expect(bc, 8192);
+        tma_load_3d(cur < 2 ? sProd + cur * 8192 : sPX + (cur - 2) * 8192, &p.mprod, bc, myJ0, myI, (sl + NP) * 64);
+      }
     }
   }
   sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
