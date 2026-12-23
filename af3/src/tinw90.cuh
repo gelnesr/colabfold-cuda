@@ -6,6 +6,9 @@
 // accumulators hold a projection column and its gate (columns c and c + 32), so a = proj sigmoid(gate) mask is formed in
 // registers, staged channel-major and stored 16 bytes a piece; the gating linear's tiles are stored f16 where they lie.
 #pragma once
+#ifndef LF_TRI_KTAIL   // (Mol-1's 320/448: the zero-fill half of the last 128-channel block skipped; 0 = the full block, the control)
+#define LF_TRI_KTAIL 1
+#endif
 #include "tu_common.cuh"
 #if !defined(LF_TINW90_TU)
 #include "gin90.cuh"
@@ -87,7 +90,10 @@ template <bool FIRST, int... Ks> __device__ __forceinline__ void slab(float (&ac
 template <int C, int S> __device__ __forceinline__ void slabs(float (&acc)[64], uint32_t aU, uint32_t wU) {
   if constexpr (S < (C + 127) / 128) {
     const uint64_t da = tr90::desc(aU + S * 8192), db = tr90::desc(wU + S * 16384);
-    slab<S == 0, 0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
+    if constexpr (LF_TRI_KTAIL && (C & 127) && S == (C + 127) / 128 - 1)   // (320/448: the last chunk's upper 64 channels are zero fill)
+      slab<S == 0, 0, 1>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
+    else
+      slab<S == 0, 0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
     slabs<C, S + 1>(acc, aU, wU);
   }
 }
@@ -1485,6 +1491,14 @@ __device__ __forceinline__ void chunk256s8(float (&acc)[128], uint64_t da, uint6
   mma256s8<64, 64, 1>(acc, alo, ahi, blo, bhi);
   mma256s8<96, 96, 1>(acc, alo, ahi, blo, bhi);
 }
+// (the K tail of a C % 128 == 64 width - Mol-1's 320 and 448: the chunk's upper 64 channels are zero fill in both
+// operands, so their two k32 steps add exact zeros; skipped)
+__device__ __forceinline__ void chunk256s8Half(float (&acc)[128], uint64_t da, uint64_t db) {
+  const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
+  const uint32_t blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+  mma256s8<0,  0,  1>(acc, alo, ahi, blo, bhi);
+  mma256s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
+}
 template <int OA, int OB, int SD>
 __device__ __forceinline__ void mma16s8(float (&d)[8], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
   if constexpr (SD == 0) {
@@ -1735,6 +1749,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
         const uint64_t da = desc(sA_u + (uint32_t)(ks * 8192));
         const uint64_t db = desc(sW_u + (uint32_t)(st * L::W_BYTES));
         if (ks == 0) { chunk256s8<1>(acc, da, db); }
+        else if (LF_TRI_KTAIL && (C & 127) && ks == KC - 1) { chunk256s8Half(acc, da, db); }
         else         { chunk256s8<0>(acc, da, db); }
         wgCommit();
         if (prevSt >= 0) {
@@ -1917,6 +1932,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
             const uint64_t da = desc(sA_u + (uint32_t)(ks * 8192));
             const uint64_t db = desc(sW_u + (uint32_t)(st * L::W_BYTES));
             if (ks == 0) { slab<true,  0, 1, 2, 3>(acc64, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32)); }
+            else if (LF_TRI_KTAIL && (C & 127) && ks == KC - 1) { slab<false, 0, 1>(acc64, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32)); }
             else         { slab<false, 0, 1, 2, 3>(acc64, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32)); }
             wgCommit();
             if (prevSt >= 0) {
@@ -1947,6 +1963,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
         const uint64_t da = desc(sA_u + (uint32_t)(ks * 8192));
         const uint64_t db = desc(sW_u + (uint32_t)(st * L::W_BYTES));
         if (ks == 0) { chunk256s8<1>(acc, da, db); }
+        else if (LF_TRI_KTAIL && (C & 127) && ks == KC - 1) { chunk256s8Half(acc, da, db); }
         else         { chunk256s8<0>(acc, da, db); }
         wgCommit();
         if (prevSt >= 0) {
