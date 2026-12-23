@@ -2247,6 +2247,13 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
     case 64: return run(std::integral_constant<int, 64>{});
     case 128: return run(std::integral_constant<int, 128>{});
     case 256: return run(std::integral_constant<int, 256>{});
+#ifndef LF_LNH_MOL1
+#define LF_LNH_MOL1 1   // (Mol-1's 320 and 448: the pair-logits LN + head projection fused, as at 384/512; 0 = layerNormK + GEMM + layout)
+#endif
+#if LF_LNH_MOL1
+    case 320: return run(std::integral_constant<int, 320>{});
+    case 448: return run(std::integral_constant<int, 448>{});
+#endif
     case 384: return run(std::integral_constant<int, 384>{});
     case 512: return run(std::integral_constant<int, 512>{});
     default: return false;
