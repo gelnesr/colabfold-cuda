@@ -1855,19 +1855,26 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
     if (qb < p.pp) { const unsigned u = (unsigned)qb, i = u / (unsigned)p.np, j = u - i * (unsigned)p.np;
       if (i < (unsigned)p.n && j < (unsigned)p.n) m1 = p.mask ? __ldg(p.mask + (p.T ? ((size_t)j * p.n + i) : ((size_t)i * p.n + j))) : 1.f; }
 
-#pragma unroll 1
-    for (int r4 = 0; r4 < 16; r4 += 4) {
-      const uint32_t trow = (uint32_t)(16 * warp + r4 + rowInW);
+    // (all four row groups' pair loads go out before the first LayerNorm)
+    uint4 rawAll[4][NSL64];
+    bool okAll[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const uint32_t trow = (uint32_t)(16 * warp + 4 * r + rowInW);
       const long long qq = row0 + (long long)trow;
       const unsigned u = (unsigned)qq, qi = u / (unsigned)p.np, qj = u - qi * (unsigned)p.np;
-      const bool ok = qq < p.pp && qi < (unsigned)p.n && qj < (unsigned)p.n;
+      okAll[r] = qq < p.pp && qi < (unsigned)p.n && qj < (unsigned)p.n;
       const size_t src = p.T ? ((size_t)qj * p.n + qi) : ((size_t)qi * p.n + qj);
       const __nv_bfloat16* rp = p.pair + src * C;
-      uint4 raw[NSL64];
 #pragma unroll
-      for (int sl = 0; sl < NSL64; ++sl) {
-        raw[sl] = ok ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (sub << 3))) : make_uint4(0u, 0u, 0u, 0u);
-      }
+      for (int sl = 0; sl < NSL64; ++sl)
+        rawAll[r][sl] = okAll[r] ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (sub << 3))) : make_uint4(0u, 0u, 0u, 0u);
+    }
+#pragma unroll
+    for (int r4 = 0; r4 < 16; r4 += 4) {
+      const uint32_t trow = (uint32_t)(16 * warp + r4 + rowInW);
+      const bool ok = okAll[r4 >> 2];
+      const uint4 (&raw)[NSL64] = rawAll[r4 >> 2];
       float sm1 = 0.f, ss = 0.f;
 #pragma unroll
       for (int sl = 0; sl < NSL64; ++sl) {
