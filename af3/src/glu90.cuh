@@ -570,6 +570,9 @@ static_assert((2 * F8_NST8 + 2) * 8 <= 256, "glu90 fp8 barriers");
 static_assert(F8_SMEM8 <= 232448 && F8_SMEM16 <= 232448, "glu90 fp8 shared memory");
 constexpr float F8_XSC = 16.f;
 
+#ifndef LF_GLU_KTAIL
+#define LF_GLU_KTAIL 1   // (--define=LF_GLU_KTAIL=0: every K chunk in full - the control)
+#endif
 struct Params8 {
   CUtensorMap tm_x;          // LN(pair) e4m3 [rows][C]: box {128, 64, 1}, SW128
   CUtensorMap tm_w;          // W1 e4m3 [2I][C] (128a|128b tiles): box {128, 256, 1}, SW128
@@ -578,6 +581,7 @@ struct Params8 {
   float hsc;                 // e4m3 output scale (OUT8=true only)
   long long rows;
   int I, kc, tiles_n, tiles_m, num_tiles;
+  int halfLast;              // C % 128 == 64 (Mol-1's 320 and 448): the last K chunk's upper 64 channels are zero fill
 };
 
 #if LF_GLU90
@@ -629,6 +633,14 @@ G90_DEVI void chunk256s8(float (&acc)[128], uint64_t da, uint64_t db) {
   mma256s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
   mma256s8<64, 64, 1>(acc, alo, ahi, blo, bhi);
   mma256s8<96, 96, 1>(acc, alo, ahi, blo, bhi);
+}
+// (the K tail of a C % 128 == 64 width - Mol-1's 320 and 448: the TMA boxes past C fill both operands with zeros, so the
+// chunk's upper two k32 steps add exact zeros; skipped)
+G90_DEVI void chunk256s8Half(float (&acc)[128], uint64_t da, uint64_t db) {
+  const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
+  const uint32_t blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+  mma256s8<0,  0,  1>(acc, alo, ahi, blo, bhi);
+  mma256s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
 }
 G90_DEVI void decodeTile8(int tile, int tiles_m, int tiles_n, int& m0, int& n0) {
   constexpr int MG = 8;
@@ -1022,7 +1034,8 @@ __global__ void __launch_bounds__(NTHR, 1) glu90Fp8CoopK(const __grid_constant__
       mbar_wait(&full[s], (seq / NST_C) & 1);
       const uint32_t st = su32(smem + s * STG_C);
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-      chunk256s8<0>(acc, desc128(st + (uint32_t)(cw * 8192)), desc128(st + 16384u));
+      if (p.halfLast && k == p.kc - 1) chunk256s8Half(acc, desc128(st + (uint32_t)(cw * 8192)), desc128(st + 16384u));
+      else chunk256s8<0>(acc, desc128(st + (uint32_t)(cw * 8192)), desc128(st + 16384u));
       asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
       asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
       if (t == 0) {
@@ -1140,10 +1153,10 @@ inline void launchFp8Up(Params8& p, size_t rows, int sms) {
 }
 #else
 void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream);
-void tu_launchFp8Up(bool out8, Params8& p, size_t rows, int sms, cudaStream_t stream);
+void tu_launchFp8Up(bool out8, int C, Params8& p, size_t rows, int sms, cudaStream_t stream);
 template <bool OUT8>
-inline void launchFp8Up(Params8& p, size_t rows, int sms) {
-  tu_launchFp8Up(OUT8, p, rows, sms, STREAM);
+inline void launchFp8Up(Params8& p, int C, size_t rows, int sms) {   // (C: the unit sets halfLast - KITE)
+  tu_launchFp8Up(OUT8, C, p, rows, sms, STREAM);
 }
 #endif
 
@@ -1246,7 +1259,7 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  launchFp8Up<false>(p, rows, sms);
+  launchFp8Up<false>(p, C, rows, sms);
 }
 
 inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I, const std::string& pre,
@@ -1274,7 +1287,7 @@ inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  launchFp8Up<true>(p, rows, sms);
+  launchFp8Up<true>(p, C, rows, sms);
   fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_16BF, 1.f);
 }
 
@@ -1300,7 +1313,7 @@ inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, 
   p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  launchFp8Up<true>(p, rows, sms);
+  launchFp8Up<true>(p, C, rows, sms);
   fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_32F, 1.f);
 }
 #endif
