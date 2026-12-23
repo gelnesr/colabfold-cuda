@@ -9,6 +9,9 @@
 // Hits 75-86% of H100 PCIe's 1,940 GB/s HBM2e SOL (138 us C=384 / 191 us C=512 at L=261), 0 C751x warnings.
 // AF3_TOUTW90=0 disables (triangleOutK); =1 FP8 e4m3 (default); =2 exact FP16.
 #pragma once
+#ifndef LF_TRI_KTAIL   // (Mol-1's 320/448: the zero-fill half of the last 128-channel block skipped; 0 = the full block, the control)
+#define LF_TRI_KTAIL 1
+#endif
 #include "tu_common.cuh"
 #if !defined(LF_TOUTW90_TU)
 #include "gin90.cuh"
@@ -177,6 +180,34 @@ template <int SD> __device__ __forceinline__ void stepFp8(float (&acc)[64], uint
   wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
   wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
   wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+  wgmma_commit();
+}
+template <int SD> __device__ __forceinline__ void wgmma_fp8_n64(float* d, uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, %34, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+    : "l"(da), "l"(db), "n"(SD));
+}
+// (Mol-1's 320 and 448: the last 128-channel block of K and of N is half zero fill. NK k32 steps of the 128-wide K chunk
+// (2: its live half), and N64 the m64n64 form for the last output block - its accumulator is the first 32 of the n128
+// form's, column for column, which is all the epilogue reads of a half block)
+template <int SD, int NK, bool N64> __device__ __forceinline__ void stepFp8X(float (&acc)[64], uint32_t a0, uint32_t b0) {
+  wgmma_fence();
+  if constexpr (N64) {
+    wgmma_fp8_n64<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    if constexpr (NK == 4) {
+      wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_fp8_n64<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    }
+  } else {
+    wgmma_fp8_n128<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    if constexpr (NK == 4) {
+      wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_fp8_n128<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    }
+  }
   wgmma_commit();
 }
 template <int SD> __device__ __forceinline__ void wgmma_f16_n160(float (&d)[80], uint64_t da, uint64_t db) {
@@ -1680,16 +1711,22 @@ toutW90Fp8K(const __grid_constant__ Params p) {
       if (fullBlk) { tma_load_3d(sP + 8192,  &p.mp,  bTP, nb * 128 + 64, myJ0, myI); }
     }
     float acc[64];
+    constexpr bool TAIL = LF_TRI_KTAIL && (C & 127) != 0;            // (320/448: the last K chunk and the last N block half zero fill)
+    const bool tailN = TAIL && nb == NBLK - 1;
     {
       const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
       mbar_wait(bW + cur, ph);
-      stepFp8<0>(acc, sA_u, sW_u + (uint32_t)(cur * 16384));
+      if (tailN) stepFp8X<0, 4, true>(acc, sA_u, sW_u + (uint32_t)(cur * 16384));
+      else       stepFp8<0>(acc, sA_u, sW_u + (uint32_t)(cur * 16384));
       ++wTick;
     }
     for (int ks = 1; ks < NSL8; ++ks) {
       const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
       mbar_wait(bW + cur, ph);
-      stepFp8<1>(acc, sA_u + (uint32_t)(ks * 8192), sW_u + (uint32_t)(cur * 16384));
+      const uint32_t aK = sA_u + (uint32_t)(ks * 8192), wK = sW_u + (uint32_t)(cur * 16384);
+      const bool tailK = TAIL && ks == NSL8 - 1;
+      if (tailN) { if (tailK) stepFp8X<1, 2, true>(acc, aK, wK);  else stepFp8X<1, 4, true>(acc, aK, wK); }
+      else       { if (tailK) stepFp8X<1, 2, false>(acc, aK, wK); else stepFp8<1>(acc, aK, wK); }
       const int oldT = wTick - 2, nxtT = oldT + W_RING;
       if (ks >= 2 && (nxtT / NSL8) < NBLK) {
         wgmma_wait<2>();
