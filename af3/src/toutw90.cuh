@@ -695,6 +695,7 @@ toutW90F16R2K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     __syncthreads();
     if (tid == 0 && sl + 2 < NSL) {
       mbar_expect(bP + cur, 8192);
@@ -891,6 +892,7 @@ toutW90F16R3K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     __syncthreads();
     if (tid == 0) {
       if (sl + 2 < NSL) {
@@ -1092,6 +1094,7 @@ toutW90Fp8R2K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     __syncthreads();
     if (tid == 0 && sl + 2 < NSL) {
       mbar_expect(bP + cur, 8192);
@@ -1281,6 +1284,7 @@ toutW90F16V2K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
     if (wiw == 0 && lane == 0 && sl + 2 < NSL) {
       mbar_expect(myBP + cur, 8192);
@@ -1442,6 +1446,7 @@ toutW90Fp8V2K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
     if (wiw == 0 && lane == 0 && sl + 2 < NSL) {
       mbar_expect(myBP + cur, 8192);
@@ -1629,6 +1634,7 @@ toutW90Fp8K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     __syncthreads();
     if (tid == 0 && sl + 2 < NSL) {
       mbar_expect(bP + cur, 8192);
@@ -1856,6 +1862,7 @@ toutW90F16K(const __grid_constant__ Params p) {
       const uint32_t gran = (uint32_t)(2 * ks + (m >> 1));
       stsm_x4(slabA + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), r0, r1, r2, r3);
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (the slot's ldmatrix reads before its TMA refill - CZ)
     __syncthreads();
     if (tid == 0 && sl + 2 < NSL) {
       mbar_expect(bP + cur, 8192);
