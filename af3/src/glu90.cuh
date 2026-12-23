@@ -581,7 +581,7 @@ struct Params8 {
   float hsc;                 // e4m3 output scale (OUT8=true only)
   long long rows;
   int I, kc, tiles_n, tiles_m, num_tiles;
-  int halfLast;              // C % 128 == 64 (Mol-1's 320 and 448): the last K chunk's upper 64 channels are zero fill
+  int halfLast;              // C % 128 == 64 (Mol-1's 320 and 448, and 192: its MSA transition): the last K chunk's upper 64 channels are zero fill
 };
 
 #if LF_GLU90
@@ -634,7 +634,7 @@ G90_DEVI void chunk256s8(float (&acc)[128], uint64_t da, uint64_t db) {
   mma256s8<64, 64, 1>(acc, alo, ahi, blo, bhi);
   mma256s8<96, 96, 1>(acc, alo, ahi, blo, bhi);
 }
-// (the K tail of a C % 128 == 64 width - Mol-1's 320 and 448: the TMA boxes past C fill both operands with zeros, so the
+// (the K tail of a C % 128 == 64 width - Mol-1's 320 and 448, and 192 in its MSA transition: the TMA boxes past C fill both operands with zeros, so the
 // chunk's upper two k32 steps add exact zeros; skipped)
 G90_DEVI void chunk256s8Half(float (&acc)[128], uint64_t da, uint64_t db) {
   const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
