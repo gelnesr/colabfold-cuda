@@ -205,7 +205,11 @@ self_id="$(sha256sum "$0" 2>/dev/null | cut -c1-32)"
 objdeps() {                       # the files nvcc recorded, one a line
   local dep="$1"
   [ -r "$dep" ] || return 1
-  tr '\\' ' ' < "$dep" | tr -s ' \n' '\n\n' | sed -e '/:$/d' -e '/^$/d' | sort -u
+  # real nvcc writes "<target> : <dep> \" - with a space before the colon, so the target is its own
+  # token and does NOT end in ':'. Drop everything up to the first colon instead of filtering tokens,
+  # or the target ("<obj>.building", already renamed away by stamp time) is taken for a dependency and
+  # every stamp fails the existence check.
+  tr '\\\n' '  ' < "$dep" | sed -e 's|^[^:]*:||' | tr -s ' ' '\n' | sed -e '/^$/d' | sort -u
 }
 
 objstamp() {                      # objstamp <obj> <command string>  ->  stamp on stdout, or fail
@@ -237,7 +241,8 @@ compile_obj() {
     fi
   fi
   rm -f "$obj.stamp"
-  "$@" -MD -MF "$obj.d.building" -c "$src" -o "$obj.building" >> "$log" 2>&1 || return 1
+  "$@" -MD -MF "$obj.d.building" -c "$src" -o "$obj.building" >> "$log" 2>&1 \
+    || { rm -f "$obj.building" "$obj.d.building"; return 1; }
   # A compiler that ignores -MD leaves no depfile; that is not a failure, it only means this object
   # can never be reused - so drop any older depfile rather than let it validate the new object.
   mv -f "$obj.d.building" "$obj.d" 2>/dev/null || rm -f "$obj.d"

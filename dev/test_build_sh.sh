@@ -129,10 +129,12 @@ while [ $i -lt ${#a[@]} ]; do
 done
 # a compile the test asked to fail: no object, no depfile, nonzero status - as an interrupted one looks
 if [ -n "${NVCC_STUB_FAIL:-}" ] && [ "$(basename "${src:-}")" = "$NVCC_STUB_FAIL" ]; then
+  # a real compiler that fails partway has usually already created its -o file
+  [ -n "$out" ] && printf 'partial\n' > "$out"
   echo "simulated compile failure" >&2; exit 1
 fi
 if [ -n "$mf" ] && [ -n "$src" ]; then
-  { printf '%s: %s' "$out" "$src"
+  { printf '%s : %s' "$out" "$src"
     d="$(dirname "$src")"
     sed -n 's/^#include "\([^"]*\)".*/\1/p' "$src" | while IFS= read -r h; do
       [ -f "$d/$h" ] && printf ' \\\n  %s' "$d/$h"
@@ -155,6 +157,11 @@ want4() { # want4 <label> <af3.cu> <tu_one.cu> <tu_two.cu>
 run4 --incremental                      || { echo "FAIL: --incremental clean build failed" >&2; exit 1; }
 want4 "clean --incremental build" 1 1 1
 [ -f "$SB4/cf-af3.o" ] || { echo "FAIL: --incremental deleted the objects it must reuse" >&2; exit 1; }
+# every object must carry a stamp, or nothing can ever be reused and the whole feature is inert.
+# (this is what a depfile-target bug looks like from the outside: objects and depfiles, no stamps)
+for o in "$SB4"/cf-af3*.o; do
+  [ -f "$o.stamp" ] || { echo "FAIL: --incremental built $o with no $o.stamp, so nothing can be reused" >&2; exit 1; }
+done
 
 printf '// only one, edited\n' > "$SB4/af3/src/only_one.cuh"
 run4 --incremental                      || { echo "FAIL: incremental rebuild failed" >&2; exit 1; }
