@@ -25,14 +25,15 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
 # git ls-files --recurse-submodules) has it empty
 [ -f "$here/cpp/featurise/featurise.cpp" ] || { echo "cpp/ is empty: run  git submodule update --init  (it is sokrypton/colabfold-cpp)" >&2; exit 1; }
-archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=()
+archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""
 for a in "$@"; do
   case "$a" in
     --archs=?*) archs="${a#--archs=}" ;;
     --rpath=?*) rpath_dir="${a#--rpath=}" ;;
     --cuda-home=?*) cuda_home="${a#--cuda-home=}" ;;
     --define=?*) defines+=("-D${a#--define=}") ;;
-    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], each with a value)" >&2; exit 1 ;;
+    --incremental) incremental=1 ;;
+    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental)" >&2; exit 1 ;;
     *) ports+=("$a") ;;
   esac
 done
@@ -178,6 +179,77 @@ includes() {
   done
   printf '%s\n' "${!seen[@]}" | sort
 }
+
+# --- per-object stamps, opt-in with --incremental ------------------------------------------------
+# The stamp above is one hash of every source in the tree, so touching any header recompiles all ~23
+# units even though almost none of them include it. Measured here: a three-line edit to
+# af3/src/pairtrack.cuh costs 1,753 s, of which flash90_4x4_tu.cu is ~20 minutes and depends on none
+# of it. With --incremental each object instead carries its own stamp, built from:
+#
+#   * the exact compile command, so two --define variants in one tree never share an object;
+#   * the compiler's own identity, so a toolkit change rebuilds;
+#   * build.sh itself, so changing these rules rebuilds;
+#   * the content of every file the COMPILER says it read (nvcc -MD), not what a grep guessed -
+#     this is what catches headers reached through -I, which the quoted-include walk above misses
+#     (cpp/relax/pipeline.h and lbfgs/lbfgs.cpp via -Icpp/relax);
+#   * and a listing of each directory those files live in, because ADDING a nearer header changes
+#     which file is resolved while every previously recorded dependency still hashes identically.
+#
+# A missing or unreadable depfile means rebuild. The object is written under a temporary name and
+# renamed before its stamp is written, and the old stamp is removed first, so a compile that is
+# interrupted or fails can never leave a stamp that validates a partial object.
+# The outer per-binary stamp is unchanged and still decides whether the executable is relinked.
+nvcc_id="$("$nvcc_bin" --version 2>/dev/null | tr '\n' ' ')"
+self_id="$(sha256sum "$0" 2>/dev/null | cut -c1-32)"
+
+objdeps() {                       # the files nvcc recorded, one a line
+  local dep="$1"
+  [ -r "$dep" ] || return 1
+  tr '\\' ' ' < "$dep" | tr -s ' \n' '\n\n' | sed -e '/:$/d' -e '/^$/d' | sort -u
+}
+
+objstamp() {                      # objstamp <obj> <command string>  ->  stamp on stdout, or fail
+  local obj="$1" cmd="$2" f d
+  local -a deps
+  mapfile -t deps < <(objdeps "$obj.d") || return 1
+  [ ${#deps[@]} -gt 0 ] || return 1
+  for f in "${deps[@]}"; do [ -f "$f" ] || return 1; done
+  {
+    printf 'CMD %s\nCC %s\nSELF %s\n' "$cmd" "$nvcc_id" "$self_id"
+    for f in "${deps[@]}"; do printf '%s %s\n' "$(sha256sum "$f" | cut -d" " -f1)" "$f"; done
+    printf '%s\n' "${deps[@]}" | sed 's|/[^/]*$||' | sort -u | while IFS= read -r d; do
+      [ -d "$d" ] || continue
+      printf 'DIR %s %s\n' "$d" "$(ls -1a "$d" | sort | sha256sum | cut -d" " -f1)"
+    done
+  } | sha256sum | cut -c1-32
+}
+
+# compile_obj <object> <source> <argv...>   - honours --incremental, always leaves a sound object
+compile_obj() {
+  local obj="$1" src="$2"; shift 2
+  local cmd="$*"
+  if [ -n "$incremental" ] && [ -f "$obj" ]; then
+    local have want
+    have="$(cat "$obj.stamp" 2>/dev/null || true)"
+    want="$(objstamp "$obj" "$cmd" 2>/dev/null || true)"
+    if [ -n "$want" ] && [ "$have" = "$want" ]; then
+      echo "up to date: $obj" >> "$log"; return 0
+    fi
+  fi
+  rm -f "$obj.stamp"
+  "$@" -MD -MF "$obj.d.building" -c "$src" -o "$obj.building" >> "$log" 2>&1 || return 1
+  # A compiler that ignores -MD leaves no depfile; that is not a failure, it only means this object
+  # can never be reused - so drop any older depfile rather than let it validate the new object.
+  mv -f "$obj.d.building" "$obj.d" 2>/dev/null || rm -f "$obj.d"
+  mv -f "$obj.building" "$obj" || return 1
+  if [ -n "$incremental" ] && objstamp "$obj" "$cmd" > "$obj.stamp.building" 2>/dev/null; then
+    mv -f "$obj.stamp.building" "$obj.stamp"
+  else
+    rm -f "$obj.stamp.building"
+  fi
+  return 0
+}
+
 building=(); ready=()
 for port in "${ports[@]}"; do
   case "$port" in featurise) continue ;; af3|af2) fast=--use_fast_math ;; plm|ef2|msap|mfold|bioemu2|rfd4p) fast="" ;; *) echo "unknown port $port" >&2; exit 1 ;; esac
@@ -233,15 +305,17 @@ for port in "${ports[@]}"; do
   objs=(); for x in ${others[@]+"${others[@]}"}; do objs+=("$out.$(basename "$x" .cu).o"); done
   ( cd "$here/$port" && {
       subpids=(); cores=$(nproc 2>/dev/null || echo 2)
-      $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} -c src/$port.cu \
-        -o "$out.o" >> "$log" 2>&1 & subpids+=($!)
+      compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} \
+        --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
+        ${defines[@]+"${defines[@]}"} & subpids+=($!)
       for x in ${others[@]+"${others[@]}"}; do
         while [ "$(jobs -rp | wc -l)" -ge "$cores" ]; do sleep 0.2; done
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
         case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; esac
-        $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
-          ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 & subpids+=($!)
+        compile_obj "$out.$(basename "$x" .cu).o" "$x" $prio nvcc -O1 -std=c++17 $archflags \
+          ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast \
+          ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} & subpids+=($!)
       done
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
     } \
@@ -250,7 +324,8 @@ for port in "${ports[@]}"; do
          grep -q "FAILED rfd4p-featurise" "$log" 2>/dev/null && [ "$port" = rfd4p ] && { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          sleep 1; done \
     && nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1 \
-    && rm -f "$out.o" "$out".*.o && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
+    && { [ -n "$incremental" ] || rm -f "$out.o" "$out".*.o "$out".o.d "$out".*.o.d "$out".o.stamp "$out".*.o.stamp; } \
+    && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
   pids+=($!)
 done

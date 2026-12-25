@@ -100,4 +100,97 @@ if grep -q "code=compute_90a" "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_90,
   exit 1
 fi
 
+# 4. --incremental: per-object stamps must rebuild exactly the units an edit reaches, and nothing else.
+#    The stub nvcc honours -MD, so the dependency list under test is the compiler's own, not a guess.
+SB4="$TMP/sb4"
+make_sandbox "$SB4"
+mkdir -p "$SB4/af3/src" "$SB4/ef2/src" "$SB4/cpp/af3/src" "$SB4/cpp/bioemu2/src" "$SB4/plm"
+printf '// shared\n'                                 > "$SB4/af3/src/shared.cuh"
+printf '// only one\n'                               > "$SB4/af3/src/only_one.cuh"
+printf '#include "shared.cuh"\n'                     > "$SB4/af3/src/af3.cu"
+printf '#include "shared.cuh"\n#include "only_one.cuh"\n' > "$SB4/af3/src/tu_one.cu"
+printf '#include "shared.cuh"\n'                     > "$SB4/af3/src/tu_two.cu"
+touch "$SB4/af3/src/a.h" \
+      "$SB4/ef2/src/a.inc" "$SB4/ef2/src/triin90.cuh" "$SB4/ef2/src/pair90.cuh" "$SB4/ef2/src/atomffn90.cuh" \
+      "$SB4/cpp/a.h" "$SB4/cpp/af3/src/a.cuh" "$SB4/cpp/bioemu2/src/a.h" "$SB4/plm/a.cuh"
+cp "$SB1/bin/g++" "$SB4/bin/g++"
+cat > "$SB4/bin/nvcc" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then echo "Cuda compilation tools, release 12.8, V12.8.0"; exit 0; fi
+echo "NVCC_ARGS: $*" >> "$(dirname "$0")/nvcc.log"
+out=""; src=""; mf=""; a=("$@"); i=0
+while [ $i -lt ${#a[@]} ]; do
+  case "${a[$i]}" in
+    -o)  i=$((i+1)); out="${a[$i]}" ;;
+    -c)  i=$((i+1)); src="${a[$i]}" ;;
+    -MF) i=$((i+1)); mf="${a[$i]}" ;;
+  esac
+  i=$((i+1))
+done
+# a compile the test asked to fail: no object, no depfile, nonzero status - as an interrupted one looks
+if [ -n "${NVCC_STUB_FAIL:-}" ] && [ "$(basename "${src:-}")" = "$NVCC_STUB_FAIL" ]; then
+  echo "simulated compile failure" >&2; exit 1
+fi
+if [ -n "$mf" ] && [ -n "$src" ]; then
+  { printf '%s: %s' "$out" "$src"
+    d="$(dirname "$src")"
+    sed -n 's/^#include "\([^"]*\)".*/\1/p' "$src" | while IFS= read -r h; do
+      [ -f "$d/$h" ] && printf ' \\\n  %s' "$d/$h"
+    done
+    printf '\n'
+  } > "$mf"
+fi
+[ -n "$out" ] && { printf 'obj %s\n' "$src" > "$out"; chmod +x "$out"; }
+exit 0
+EOF
+chmod +x "$SB4/bin/nvcc"
+
+run4() { : > "$SB4/bin/nvcc.log"; PATH="$SB4/bin:/usr/bin:/bin" bash "$SB4/build.sh" "$@" af3 >/dev/null 2>&1; }
+ncomp() { grep -oE -- "-c [^ ]*$1 " "$SB4/bin/nvcc.log" | wc -l | tr -d ' '; }
+want4() { # want4 <label> <af3.cu> <tu_one.cu> <tu_two.cu>
+  local got="$(ncomp af3.cu)/$(ncomp tu_one.cu)/$(ncomp tu_two.cu)"
+  [ "$got" = "$2/$3/$4" ] || { echo "FAIL: $1: compiled af3/tu_one/tu_two = $got, wanted $2/$3/$4" >&2; exit 1; }
+}
+
+run4 --incremental                      || { echo "FAIL: --incremental clean build failed" >&2; exit 1; }
+want4 "clean --incremental build" 1 1 1
+[ -f "$SB4/cf-af3.o" ] || { echo "FAIL: --incremental deleted the objects it must reuse" >&2; exit 1; }
+
+printf '// only one, edited\n' > "$SB4/af3/src/only_one.cuh"
+run4 --incremental                      || { echo "FAIL: incremental rebuild failed" >&2; exit 1; }
+want4 "edit to a header only tu_one includes" 0 1 0
+
+printf '// shared, edited\n' > "$SB4/af3/src/shared.cuh"
+run4 --incremental                      || { echo "FAIL: incremental rebuild failed" >&2; exit 1; }
+want4 "edit to a header every unit includes" 1 1 1
+
+run4 --incremental --define=LF_X=1      || { echo "FAIL: incremental build with a define failed" >&2; exit 1; }
+want4 "a --define the sources did not change" 1 1 1
+
+# a header ADDED beside the sources can shadow one reached through -I while every recorded dependency
+# still hashes the same, so the directory listing is part of the stamp and this must rebuild (WARP's case)
+printf '// new neighbour\n' > "$SB4/af3/src/zz_new.cuh"
+run4 --incremental --define=LF_X=1      || { echo "FAIL: incremental build after adding a header failed" >&2; exit 1; }
+want4 "a header added beside the sources" 1 1 1
+
+# an interrupted or failed compile must leave no stamp that would validate its half-written object
+printf '// shared, edited twice\n' > "$SB4/af3/src/shared.cuh"
+: > "$SB4/bin/nvcc.log"
+if NVCC_STUB_FAIL=tu_two.cu PATH="$SB4/bin:/usr/bin:/bin" bash "$SB4/build.sh" --incremental af3 >/dev/null 2>&1; then
+  echo "FAIL: a failed compile did not fail the build" >&2; exit 1
+fi
+[ -f "$SB4/cf-af3.tu_two.o.stamp" ] && { echo "FAIL: a failed compile left a stamp behind" >&2; exit 1; }
+[ -f "$SB4/cf-af3.tu_two.o.building" ] && { echo "FAIL: a failed compile left a partial object in place" >&2; exit 1; }
+run4 --incremental                      || { echo "FAIL: rebuild after a failed compile failed" >&2; exit 1; }
+want4 "retry after one unit failed" 0 0 1
+
+# and the default is unchanged: a clean build every time, objects removed once they are linked
+rm -f "$SB4"/cf-af3*.o "$SB4"/cf-af3*.o.d "$SB4"/cf-af3*.o.stamp "$SB4/cf-af3" "$SB4/cf-af3.arch"
+run4                                    || { echo "FAIL: default build failed" >&2; exit 1; }
+want4 "default build" 1 1 1
+[ -f "$SB4/cf-af3.o" ] && { echo "FAIL: the default build kept its objects" >&2; exit 1; }
+printf '// shared, edited three times\n' > "$SB4/af3/src/shared.cuh"
+run4                                    || { echo "FAIL: default rebuild failed" >&2; exit 1; }
+want4 "default rebuild after an edit" 1 1 1
+
 echo "PASS test_build_sh"
