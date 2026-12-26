@@ -365,7 +365,10 @@ bool tu_launchGoutwTransE8(const ParamsT& p, int C, int Wd, int sms, cudaStream_
   // 384 threads cap the register file at 168/thread, the frame goes 696 -> 1672, and the spill
   // costs far more than the third warpgroup buys. Spill dominates warp count; see the thread.
   // The TRA aliasing itself is bit-exact and stays available - it is simply not what was wrong.
-  GOUTWT_CASE(256, 256, 2, 1, 3, true,  false)    // SMEM 219,208  - Protenix-2, NBLK 2
+  // GENIE 2026-12-26: NSLOT = RG*KC = 4 with the ring aliased across BOTH dead pair tiles.
+  // NSLOT*SLOT == RG*PT identically, so the ring costs nothing and lookahead becomes RG-1 = 1
+  // WHOLE group at every width - where NSLOT=3 gave only 0.5 of a group at C=256 and 0 at 320.
+  GOUTWT_CASE(256, 256, 2, 1, 4, true,  true)     // SMEM 170,072  - Protenix-2, NBLK 2, aliased ring
   GOUTWT_CASE(320, 320, 1, 1, 3, false, false)   // SMEM 179,784  - Mol-1, NBLK 3, padded CP 384, streamed ring
   // 448 and 512 are NBLK = 4: 256 accumulator floats a thread before ln8, act8 or addressing, over
   // the register file on its own. Not a missing case - a different kernel. See the static_assert

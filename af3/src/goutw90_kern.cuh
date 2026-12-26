@@ -78,7 +78,11 @@ struct LayWT {
   // The ring is drained at hidden-loop exit (tcur == TTOT, every issued tile waited) and there is
   // a __syncthreads() there already, so the epilogue's write-back is safe without a second one.
   static constexpr int TRRES = TRA ? 0 : NSLOT * SLOT;     // what the ring costs the BUDGET
-  static constexpr int TR_O = TRA ? XT : W_O + WBYTES;     // warpgroup 0's pair tile is at 0*TILE + XT
+  // GENIE 2026-12-26: layout is [XT_0..XT_{RG-1}][PT_0..PT_{RG-1}], so every warpgroup's dead
+  // pair tile forms ONE contiguous region and the ring spans all of them. NSLOT*SLOT == RG*PT
+  // identically, so NSLOT = RG*KC is free at EVERY width and gives RG-1 whole groups of
+  // lookahead independent of C. NSLOT=3 gave 0.5 of a group at C=256 and 0 at C=320. #5/8086634602
+  static constexpr int TR_O = TRA ? RG * STG * XT : W_O + WBYTES;
   static constexpr int TRBYTES = NSLOT * SLOT;
   static constexpr int F_O = W_O + WBYTES + TRRES;    // per-row LayerNorm moments and the two biases
   static constexpr int FBYTES = 4 * C * 4;
@@ -96,8 +100,8 @@ struct LayWT {
   // CHECK=false instantiates the layout for its size ALONE, so a negative assertion below can
   // state that a shape does not fit without the class refusing to exist first.
   static_assert(!CHECK || SMEM <= 232448, "LayWT shared memory - this (C, RG, NSLOT) does not close");
-  static_assert(!TRA || NSLOT * SLOT <= PT,
-                "LayWT: the aliased ring does not fit in one warpgroup's pair tile - lower NSLOT");
+  static_assert(!TRA || NSLOT * SLOT <= RG * STG * PT,
+                "LayWT: the aliased ring does not fit in the pair tiles - lower NSLOT");
   static_assert(I % 128 == 0, "LayWT: the hidden width is a whole number of 128-column blocks");
   static_assert(ROWS == 64, "LayWT: 64-row tiles, as goutw90K");
 };
@@ -184,8 +188,10 @@ __global__ void __launch_bounds__(RG * 128, 1) goutwTransK(const __grid_constant
   const int stride = (int)gridDim.x * RG, first = (int)blockIdx.x * RG + wg;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
-  uint8_t* st = smem + (size_t)wg * L::TILE;
-  uint8_t* sP = st + L::XT;                      // the WHOLE row now: NBLK blocks of 16,384
+  // [XT_0..XT_{RG-1}][PT_0..PT_{RG-1}]: gathered tiles first, then the pair tiles, so the pair
+  // tiles are contiguous and the aliased ring addresses them as one flat array of SLOTs.
+  uint8_t* st = smem + (size_t)wg * L::XT;
+  uint8_t* sP = smem + (size_t)(RG * STG) * L::XT + (size_t)wg * L::PT;   // NBLK blocks of 16,384
   uint8_t* sWg = sW + (WRES ? 0 : wg * L::WONE); // blocked: this warpgroup's own output-weight block
   uint32_t wphase = 0;
   float* mo = sMo + wg * ROWS * 2;
@@ -400,6 +406,15 @@ __global__ void __launch_bounds__(RG * 128, 1) goutwTransK(const __grid_constant
     };
     auto waitTile = [&](int t) { barWait(tBar + (t % NSLOT), (uint32_t)((t / NSLOT) & 1)); };
     auto slotOf   = [&](int t) { return su(sTr) + (t % NSLOT) * L::SLOT; };
+    // The ring barriers are CTA-lifetime but tcur restarts at 0 here, so the phase derived from
+    // t/NSLOT is only right if the previous iteration left every slot on an even use count.
+    // That holds by accident at NSLOT=3 and fails at NSLOT=RG*KC (iDim 768 -> 9 uses, every
+    // phase inverted on iteration two; 640 -> 8/8/7/7). Re-arming is exact for ANY iDim, which
+    // is what pairtrack admits, and costs two CTA barriers per TILE ROW. KITE, #5/8086600572.
+    __syncthreads();                       // every warpgroup is done with last row's ring
+    if (tid == 0)
+      for (int sB = 0; sB < NSLOT; ++sB) barInit(tBar + sB, 1);
+    __syncthreads();
     int tcur = 0, tnext = 0;
     if (tid == 0) while (tnext < TTOT && tnext - tcur < NSLOT) issueTile(tnext++);
     __syncthreads();
