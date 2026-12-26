@@ -2291,6 +2291,8 @@ inline bool gridOutPersist(const half* gathered, const half* Wout, const float* 
   return true;
 }
 #include "gout90.cuh"     // (Hopper: this projection on wgmma)
+#include "goutw90.cuh"    // (the same projection, width-generic; kernel in goutw90_tu.cu)
+#include "goutw90_fuse.cuh"   // (the pipeline side of the wide transition fusion: the pack cache)
 #include "lnh90.cuh"
 #include "opmout90.cuh"
 #if LF_GATE_OUT_SM12
