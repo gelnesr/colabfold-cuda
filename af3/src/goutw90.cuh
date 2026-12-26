@@ -85,7 +85,11 @@ constexpr int XSLAB = 64 * 64 * 2;         // one gathered slab: 64 rows x 64 k 
 //    512    does not fit    RG=3 216,104     0 -> 12
 //
 // 320 and 384 pad to the same WDP and CP and are byte-identical layouts.
-template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1>
+// CHECK: GENIE. LayWT (goutw90_kern.cuh) probes the shared-memory budget with static_asserts
+// that EXPECT a configuration to be over it, which cannot be written while this one fires first.
+// Defaults true, so every existing instantiation is unchanged.
+template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1,
+          bool CHECK = true>
 struct LayW {
   static constexpr int EB    = (int)sizeof(OT);    // 2 for f16/bf16, 1 for e4m3
   static constexpr int KPS   = EB == 1 ? 128 : 64; // k a slab: FP8 wgmma is k32, the 16-bit one k16
@@ -131,7 +135,7 @@ struct LayW {
   // the reserve stops claiming a case that cannot occur. (WARP, issue 5 #8100608227.)
   static constexpr int SMEM  = BAR_O + (RG * STG + 1 + (WRES ? 0 : NWCOPY)) * 8 + 960;
   static constexpr int NTHR  = RG * 128;
-  static_assert(SMEM <= 232448, "goutw90 shared memory - this width needs the streamed ring, not residency");
+  static_assert(!CHECK || SMEM <= 232448, "goutw90 shared memory - this width needs the streamed ring, not residency");
   static_assert(WD % 64 == 0, "goutw90: Wd is a multiple of 64 (the TMA box's k granularity)");
   static_assert(C % 64 == 0, "goutw90: C is a multiple of 64 (the pair store's column granularity)");
   static_assert(ROWS == 64, "goutw90 v1: 64-row tiles, as gout90K");
@@ -198,6 +202,57 @@ struct Params {
 // unit so the main one does not pay to compile it. Returns false for a width with no instantiation.
 bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stream);
 
+
+// The wide equivalent of gout90::FuseTrans (gout90.cuh:378). pairUpdates arms this between the row
+// and the column grid pass; the column pass's output kernel consumes it and counts the rows it
+// covered, and the standalone transition is skipped only if that count reaches n*n. Same protocol,
+// so a partial fusion is a hard error there rather than silently-dropped work here.
+struct FuseTransW {
+  bool want = false;
+  size_t doneRows = 0;
+  const float* gmT = nullptr;      // pairTransition.inputLayerNormScale
+  const float* btT = nullptr;      // pairTransition.inputLayerNormOffset
+  const float* b1 = nullptr;
+  const float* b2 = nullptr;
+  const half* W1 = nullptr;        // transition1, [2I][C] k-major
+  const half* W2 = nullptr;        // transition2, [C][I]  k-major
+  int iDim = 0;                    // the hidden width, read from transition1's length
+};
+inline LF_TLS FuseTransW FUSE_TRANS;
+
+struct ParamsT : Params {
+  CUtensorMap mw1;        // transition W1, e4m3, K-major [2I (n)][C (k)]: box {128, 128, 1}
+  CUtensorMap mw2;        // transition W2, e4m3, K-major [C (n)][I (k)]:  box {128, 128, 1}
+  const float* gmT = nullptr;   // LayerNorm gamma, C
+  const float* btT = nullptr;   // LayerNorm beta, C
+  const float* b1  = nullptr;   // W1 bias, 2I  (gate then up), or null
+  const float* b2  = nullptr;   // W2 bias, C, or null
+  float eps = 1e-5f;
+  int iDim = 0;           // the transition hidden width; 0 means 4*C, which every model in the set uses
+  // The two documented e4m3 scales. The LayerNormed pair is carried at x16 and the gated activation
+  // at x4 (commit 4ac30218, credited in the port at ba3ae02d); hg undoes the x16 before tanh so the
+  // gate argument is the true a/2, and io undoes the activation scale and W2's own quantisation on
+  // the way back to the residual. Defaults of 1 mean "no scaling", which is what the exactness
+  // harness uses: at scale 1 the construction in issue 5 #8076843897 is still exact, and the host
+  // validator shows the e4m3 margin only falls below WARP's 2^-9 envelope below scale 1/2.
+  // lnSc scales the LayerNormed pair on its way into e4m3 (the shipped x16), hg undoes that scale
+  // before tanh so the gate argument is the true a/2, and io undoes the activation scale and W2's
+  // own quantisation on the way back to the residual. The defaults are the UNSCALED chain, which
+  // is what the exactness harness runs: lnSc = 1 puts the stored activation at 2*b*sigma(a), i.e.
+  // KITE's +-1.25 / +-0.75, whose e4m3 margin the host validator measures at 0.0262 - an order
+  // above WARP's 2^-9 envelope for approximate tanh in half.
+  // The up value must leave the LN and W1 scales BEHIND before it is quantised, exactly as
+  // gout90.cuh:2455 does with uInvH = 4*inv1Eff. Dividing them out only at the output is the same
+  // product but a different kernel: it presents the activation to e4m3 at lnSc*s1 times its true
+  // size, and e4m3 saturates at 448. (KITE caught this, 8078321804 - my probes missed it because
+  // lnSc=1 and s1=256 left act8 near 192.)
+  float lnSc = 1.f, hg = 0.5f, uInv = 1.f, io = 0.5f;
+};
+
+// The same projection PLUS the pair transition, in one kernel. Returns false for any shape not
+// validated bit-exact in test_goutw90x.cu, and the caller then runs the two stages separately
+// exactly as today - so a width this does not cover cannot be broken by it.
+bool tu_launchGoutwTransE8(const ParamsT& p, int C, int Wd, int sms, cudaStream_t stream);
 }  // namespace goutw90
 
 #if defined(LF_GOUTW90_TU)       // (goutw90_tu.cu alone: cf-af3's main unit and the training programs do not compile the kernel)

@@ -97,10 +97,41 @@ __device__ __forceinline__ void mmaSS(float (&d)[64], uint32_t alo, uint32_t ahi
       : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OFFA >> 4), "n"(OFFB >> 4));
   }
 }
+
+// The same instruction with its A operand in REGISTERS rather than shared memory. The transition
+// needs it twice: the LayerNormed rows and the gated activation are both computed in registers and
+// consumed immediately, so staging either through shared memory would cost bytes the layout does
+// not have and a round trip it does not need. Four registers carry one k32 step of a 64-row tile.
+// (gout90.cuh has the identical form as mma128e8, but gout90.cuh is not in this translation unit
+// and goutw90 is deliberately independent of it - see the note at the top of goutw90.cuh.)
+template <int OFF, int SD = 1>
+__device__ __forceinline__ void mmaRS(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 0, 1, 1;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 1, 1, 1;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+// f16x2 pair -> packed e4m3 pair, round to nearest even, saturating. The transition quantises twice
+// (the normalised rows and the gated activation) and both land on the e4m3 cells the exactness
+// probe in issue 5 #8076843897 is built around.
+__device__ __forceinline__ uint32_t e8x2h(uint32_t h2) {
+  uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(r) : "r"(h2)); return (uint32_t)r;
+}
 #endif
 }  // namespace gin90e8
 
 #include "goutw90.cuh"
+#include "goutw90_pack.cuh"   // (the transition weight pack: e4m3, k-major)
+#include "goutw90_kern.cuh"   // (goutwTransK: the projection with the transition fused in)
 
 namespace goutw90 {
 
@@ -295,4 +326,51 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   return false;
 }
 
+
+// Why this one matters more than the projection it extends. The wide projection ALONE is at best
+// parity - 320 measures +11.1% / +0.6% / +0.2% against cuBLAS at n = 400 / 800 / 1200, converging
+// from above and not crossing zero. It earns its place only by carrying the transition with it,
+// which is a whole pair read and a whole pair write that stop touching HBM. That is what is being
+// measured here, and it is why no width goes on without its own fold measurement.
+//
+// Each shape below is the one proved bit-exact against BOTH probes (KITE zero-mean eps 0 and WARP
+// nonzero-mean eps 3) at production scales, with the sigma-only and uInv=1 negative controls run
+// against the same reference. Wd == C only: the probe sweep covers no other Wd, and an unproved
+// shape must not reach a user's fold.
+bool tu_launchGoutwTransE8(const ParamsT& p, int C, int Wd, int sms, cudaStream_t stream) {
+  if (p.n < 256) return false;          // same launch-bound floor as the projection
+  auto go = [&](auto cc, auto ww, auto rr, auto ss, auto nn, auto wr, auto ta) {
+    constexpr int CV = decltype(cc)::value, WV = decltype(ww)::value;
+    constexpr int RGV = decltype(rr)::value, STGV = decltype(ss)::value, NSV = decltype(nn)::value;
+    constexpr bool WRV = decltype(wr)::value, TAV = decltype(ta)::value;
+    using L = LayWT<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, NSV, true, WRV, true, TAV>;
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((goutwTransK<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, NSV, 0, WRV, TAV>), a, (size_t)L::SMEM,
+                       "goutw90::goutwTransK<e4m3>");
+    goutwTransK<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, NSV, 0, WRV, TAV>
+        <<<(unsigned)std::min((p.tiles + RGV - 1) / RGV, sms), L::NTHR, L::SMEM, stream>>>(p);
+    return true;
+  };
+  #define GOUTWT_CASE(CC, WW, RGV, STGV, NSV, WRV, TAV) \
+    if (C == (CC) && Wd == (WW)) return go(std::integral_constant<int, CC>{}, std::integral_constant<int, WW>{}, \
+                                           std::integral_constant<int, RGV>{}, std::integral_constant<int, STGV>{}, \
+                                           std::integral_constant<int, NSV>{}, std::integral_constant<bool, WRV>{}, \
+                                       std::integral_constant<bool, TAV>{});
+  GOUTWT_CASE(128, 128, 3, 1, 3, true,  false)    // SMEM 142,928  - the reference width, NBLK 1
+  // 256 runs three warpgroups, not two, and pays for the third by aliasing the transition ring
+  // into warpgroup 0's pair tile, which is dead for exactly the hidden loop (LayWT::TRA). The
+  // resident output weight is unchanged, so this buys 8 -> 12 warps/SM for no extra L2 traffic;
+  // the ring goes from three slots to two, which is the price.
+  // RG=3 was MEASURED and is a disaster: +80.1% against stock at n=800 where RG=2 is +17.79%.
+  // 384 threads cap the register file at 168/thread, the frame goes 696 -> 1672, and the spill
+  // costs far more than the third warpgroup buys. Spill dominates warp count; see the thread.
+  // The TRA aliasing itself is bit-exact and stays available - it is simply not what was wrong.
+  GOUTWT_CASE(256, 256, 2, 1, 3, true,  false)    // SMEM 219,208  - Protenix-2, NBLK 2
+  GOUTWT_CASE(320, 320, 1, 1, 3, false, false)   // SMEM 179,784  - Mol-1, NBLK 3, padded CP 384, streamed ring
+  // 448 and 512 are NBLK = 4: 256 accumulator floats a thread before ln8, act8 or addressing, over
+  // the register file on its own. Not a missing case - a different kernel. See the static_assert
+  // in goutwTransK.
+  #undef GOUTWT_CASE
+  return false;
+}
 }  // namespace goutw90
