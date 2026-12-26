@@ -51,8 +51,23 @@ struct LayWT {
   static constexpr int I = 4 * C;
   static constexpr int XT = ROWS * WDP * EB;          // gathered tile, as the projection's
   static constexpr int PT = ROWS * CP * 2;            // the WHOLE row now, bf16, not one block
+  // GENIE 2026-12-26: ring DEPTH is what this kernel is short of, measured, not aliasing.
+  // n=1400, goutwTransK, 1040 calls, identical output md5: NSLOT=3 aliased 4413.67 ms,
+  // NSLOT=3 unaliased 4432.35 ms (+0.42%, noise), NSLOT=4 aliased 3228.69 ms. So 3 -> 4 slots
+  // is -26.8% and the alias itself costs nothing. The aliased ring is capped at RG*STG*PT/SLOT
+  // slots (4 at C=256 RG=2, 3 at C=320 RG=1) because it lives in the dead pair tiles, and the
+  // remaining +8.0% against standalone transIn90SRK is that cap.
+  //
+  // XTRA buys more. The tiles are [XT_0..][PT_0..] and the weights begin immediately after, so
+  // slots placed at exactly RG*STG*TILE are CONTIGUOUS with the aliased ones and the flat
+  // (gt % NSLOT)*SLOT addressing in the kernel body is unchanged. They cost budget, which is
+  // what the spare 62,376 bytes at C=256 are for. NSLOT alone states total depth; ALIASED is
+  // how much of it is free, XTRA how much is paid, and SMEM <= 232448 is the referee.
+  static constexpr int SLOTB = 16384;                 // one 128k x 128n e4m3 block, width-independent
+  static constexpr int ALIASED = TRA ? (RG * STG * PT) / SLOTB : 0;
+  static constexpr int XTRA = (TRA && NSLOT > ALIASED) ? NSLOT - ALIASED : 0;
   static constexpr int TILE = XT + PT;
-  static constexpr int W_O = RG * STG * TILE;
+  static constexpr int W_O = RG * STG * TILE + XTRA * SLOTB;   // XTRA ring slots sit between tiles and weights
   static constexpr int WCOL = WRES ? CP : 128;
   static constexpr int WONE = WCOL * WDP * EB;
   static constexpr int WBYTES = WRES ? WONE : RG * WONE;
@@ -61,7 +76,7 @@ struct LayWT {
   // kernel round it more often - k is C instead of 128 and I is 4C instead of 512, so C == 256
   // makes four times as many trips. That granularity being already width-generic is the reason
   // this fusion is a layout problem and not a new weight path.
-  static constexpr int SLOT = 16384;
+  static constexpr int SLOT = SLOTB;
   // TRA: the ring lives INSIDE warpgroup 0's pair tile instead of in budget of its own.
   //
   // PT is dead for exactly the hidden loop. The fold at the end of the projection consumes the
@@ -122,8 +137,12 @@ struct LayWT {
   // CHECK=false instantiates the layout for its size ALONE, so a negative assertion below can
   // state that a shape does not fit without the class refusing to exist first.
   static_assert(!CHECK || SMEM <= 232448, "LayWT shared memory - this (C, RG, NSLOT) does not close");
-  static_assert(!TRA || NSLOT * SLOT <= RG * STG * PT,
-                "LayWT: the aliased ring does not fit in the pair tiles - lower NSLOT");
+  // The ring is one flat array spanning [aliased pair tiles][XTRA budgeted slots], so the
+  // aliased part must be a whole number of slots or the two halves would not abut.
+  static_assert(!TRA || (RG * STG * PT) % SLOT == 0,
+                "LayWT: the pair tiles are not a whole number of ring slots - the ring would not abut");
+  static_assert(!TRA || NSLOT >= ALIASED,
+                "LayWT: NSLOT below the free aliased depth throws away slots that cost nothing");
   static_assert(I % 128 == 0, "LayWT: the hidden width is a whole number of 128-column blocks");
   static_assert(ROWS == 64, "LayWT: 64-row tiles, as goutw90K");
 };
