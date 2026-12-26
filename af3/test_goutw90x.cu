@@ -235,7 +235,7 @@ static int exactE8(int n, int sms, int tr) {
 // subtracted the mean at all would pass every one of them. WARP's rows carry a nonzero mean and a
 // nonzero epsilon and catch exactly that. The host validator confirmed the split: KITE's set alone
 // catches six of seven deliberate faults, the pair catches all seven.
-template <int C, int WD, int RG, int STG, int NSLOT, bool WRES = true>
+template <int C, int WD, int RG, int STG, int NSLOT, bool WRES = true, bool TRA = false>
 static int exactTrans(int n, int sms, int mode) {
   constexpr int I = 4 * C;
   // KITE's width sweep (8078702843): C >= 320 needs EIGHT rows, one sign row plus seven bits.
@@ -302,7 +302,7 @@ static int exactTrans(int n, int sms, int mode) {
   cudaMemcpy(bt, hbt.data(), C * 4, cudaMemcpyHostToDevice);
   cudaMemcpy(pr, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice);
 
-  using L = goutw90::LayWT<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, true, WRES>;
+  using L = goutw90::LayWT<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, true, WRES, true, TRA>;
   goutw90::ParamsT p{};
   p.mx = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x, {(uint64_t)WD, rows, 1}, {(uint64_t)WD, rows * WD}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pr, {(uint64_t)C, (uint64_t)n, (uint64_t)n}, {(uint64_t)C * 2, (uint64_t)n * C * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -319,8 +319,8 @@ static int exactTrans(int n, int sms, int mode) {
   p.io   = 1.f / (4.f * pk.s2);         // = gout90's inv2 = 1/(4*s2). All three constants now agree.
   p.n = n; p.a0 = 0; p.tilesRow = (n + 63) / 64; p.tiles = n * p.tilesRow; p.tr = false; p.alpha = 1.f;
   static bool at = false;
-  lf_tu::setSmemOnce((goutw90::goutwTransK<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, 0, WRES>), at, (size_t)L::SMEM, "goutwTransK");
-  goutw90::goutwTransK<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, 0, WRES>
+  lf_tu::setSmemOnce((goutw90::goutwTransK<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, 0, WRES, TRA>), at, (size_t)L::SMEM, "goutwTransK");
+  goutw90::goutwTransK<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, 0, WRES, TRA>
       <<<(unsigned)std::min((p.tiles + RG - 1) / RG, sms), L::NTHR, L::SMEM, cudaStreamPerThread>>>(p);
   cudaStreamSynchronize(cudaStreamPerThread);
   if (cudaError_t e = cudaGetLastError()) { printf("trans C=%-4d mode=%d CUDA %s\n", C, mode, cudaGetErrorString(e)); return 1; }
@@ -504,6 +504,18 @@ int main(int argc, char** argv) {
   bad += exactTrans<320, 320, 1, 1, 3, false>(64, sms, 1);
   bad += exactTrans<256, 256, 2, 1, 3>(64, sms, 0);   // KITE: zero mean, eps 0, 1024 signatures
   bad += exactTrans<256, 256, 2, 1, 3>(64, sms, 1);   // WARP: nonzero mean, eps 3 - catches a skipped centring
+  // GENIE 2026-12-26: the SHIPPING C=256 config - NSLOT = RG*KC = 4 with the ring aliased across
+  // both dead pair tiles. Added, not substituted: the NSLOT=3 cases above stay exactly as they
+  // were, so a failure here is the new ring and a failure there is the relayout underneath it.
+  bad += exactTrans<256, 256, 2, 1, 4, true, true>(64, sms, 0);
+  bad += exactTrans<256, 256, 2, 1, 4, true, true>(64, sms, 1);
+  // nIter > 1 is what re-arms the ring between tile rows, and at n=64 with the full grid every
+  // warpgroup gets nIter == 1, so a stale mbarrier phase could never show. nIter is set by the
+  // GRID, not by n: shrinking sms to 8 gives stride 16 over 64 tiles, i.e. nIter == 4, at n=64's
+  // host-reference cost rather than n=192's nine times that. Both depths, to isolate the re-arm.
+  bad += exactTrans<256, 256, 2, 1, 3>(64, 8, 1);
+  bad += exactTrans<256, 256, 2, 1, 4, true, true>(64, 8, 0);
+  bad += exactTrans<256, 256, 2, 1, 4, true, true>(64, 8, 1);
   printf("\n-- transpose consistency (no host reference involved) --\n");
   bad += transposeConsistent<half, 128, 128, 3, 2>(n, sms);
   bad += transposeConsistent<half, 256, 256, 2, 1>(n, sms);
