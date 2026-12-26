@@ -211,6 +211,245 @@ static int exactE8(int n, int sms, int tr) {
   return bad ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------------------------
+// The fused transition, on arithmetic that is EXACT through the e4m3 quantisation.
+//
+// Construction by KITE (issue 5 #8076843897, #8076867076) and WARP (#8076865930), validated on
+// host first (#8077009571) at every internal scale from 1/4 to 64 before a line of this was run.
+//
+// Why it can be exact at all, when the chain contains a sigmoid. The gated activation is converted
+// to e4m3 anyway, and e4m3's cells are coarse. Choose inputs whose SwiGLU lands well inside a cell
+// and the quantised result is exactly predictable without evaluating a transcendental:
+//
+//   a = +1/2  ->  4*SiLU(+0.5) = +1.24491866   e4m3 cell [1.1875, 1.3125]     ->  +1.25  exactly
+//   a = -1/2  ->  4*SiLU(-0.5) = -0.75508134   e4m3 cell [-0.78125, -0.71875] ->  -0.75  exactly
+// SiLU(a) = a*sigma(a), gate factor included. At a = +-1/2 the magnitudes coincide with 2*sigma(a),
+// which is exactly why a sigma-only kernel checked against a sigma-only reference passed: only the
+// SIGN of the negative branch differs.
+//
+// Margins 0.0262 and 0.0355 - an order above WARP's 2^-9 envelope for approximate tanh in half,
+// which matters because the kernel uses tanh.approx.f16x2 and not a correctly rounded sigmoid.
+//
+// Two row sets, and BOTH are needed. KITE's rows are balanced +-1, which gives 1,024 distinct
+// hidden signatures with no collisions, but their mean is exactly zero - so a kernel that never
+// subtracted the mean at all would pass every one of them. WARP's rows carry a nonzero mean and a
+// nonzero epsilon and catch exactly that. The host validator confirmed the split: KITE's set alone
+// catches six of seven deliberate faults, the pair catches all seven.
+template <int C, int WD, int RG, int STG, int NSLOT, bool WRES = true>
+static int exactTrans(int n, int sms, int mode) {
+  constexpr int I = 4 * C;
+  // KITE's width sweep (8078702843): C >= 320 needs EIGHT rows, one sign row plus seven bits.
+  // At 320 there are P = C/4 = 80 pairs per half, so six bits alias pair 64 with pair 0 and two
+  // distinct hidden units become indistinguishable. 7 rows is correct at 128 and 256 only.
+  constexpr int R = C >= 320 ? 8 : 7;
+  const size_t rows = (size_t)n * n;
+  // --- the probe's channel patterns. mode 0: KITE, balanced +-1, zero mean, eps 0.
+  //     mode 1: WARP, a permutation of m-1 and m+1 with m varying by row, eps 3, gamma doubled.
+  auto pat = [&](int r, int j) -> float {
+    const int bit = r == 0 ? 0 : (((j / 2) >> (r - 1)) & 1);
+    const float s = 1.f - 2.f * (float)(bit ^ (j & 1));
+    return mode == 0 ? s : (float)(r % 9 - 4) + s;     // m = -4..4 across the rows
+  };
+  const float eps = mode == 0 ? 0.f : 3.f;
+  const float gLo = mode == 0 ? 0.5f : 1.0f, gHi = mode == 0 ? 1.0f : 2.0f;  // doubled for inv sd 1/2
+
+  std::vector<__nv_bfloat16> hp(rows * C);
+  for (size_t r = 0; r < rows; ++r) for (int c = 0; c < C; ++c) hp[r * C + c] = __float2bfloat16(pat((int)(r % R), c));
+  // the projection must contribute nothing, so the transition is the only thing under test
+  std::vector<__nv_fp8_e4m3> hx(rows * WD, __nv_fp8_e4m3(0.f)), hw((size_t)C * WD, __nv_fp8_e4m3(0.f));
+  std::vector<float> hob(C, 0.f), hgm(C), hbt(C, 0.f);
+  for (int c = 0; c < C; ++c) hgm[c] = c < C / 2 ? gLo : gHi;
+
+  // --- the weights go in as PLAIN k-major f16 and go through goutw90::packTransE8, which is the
+  // shipped path: absMaxBitsK picks the power-of-two scale, then packE8K applies the
+  // register-fragment k permutation. The test used to apply that permutation itself, which proved
+  // only that I could invert it. Now a pass proves the pack.
+
+  // --- W1: a unit pick per hidden unit. Every source channel and every hidden index is exercised.
+  std::vector<int> gsrc(I), usrc(I);
+  std::vector<half> hw1((size_t)2 * I * C, __float2half(0.f));
+  for (int h = 0; h < I; ++h) {
+    const int g = h % (C / 4), t = h / (C / 4);
+    gsrc[h] = 2 * g + (t % 2);
+    usrc[h] = C / 2 + 2 * ((17 * g + t) % (C / 4)) + ((t / 2) % 2);
+    hw1[(size_t)h * C + gsrc[h]] = __float2half(1.f);
+    hw1[(size_t)(I + h) * C + usrc[h]] = __float2half(1.f);
+  }
+  // --- W2: one signed tap per output channel, sign alternating, so the update READS BACK the
+  // activation of one identified hidden unit. That is what makes the whole chain checkable.
+  std::vector<int> pick(C);
+  std::vector<half> hw2((size_t)C * I, __float2half(0.f));
+  for (int c = 0; c < C; ++c) {
+    // ((C+1)*j + C*case) % I - KITE's general form. 257 was the C=256 instance of it.
+    pick[c] = ((C + 1) * c) % I;
+    hw2[(size_t)c * I + pick[c]] = __float2half((c & 1) ? -1.f : 1.f);
+  }
+
+  __nv_fp8_e4m3 *x, *w; float *ob, *gm, *bt; __nv_bfloat16* pr;
+  half *f1, *f2;
+  cudaMalloc(&x, hx.size()); cudaMalloc(&w, hw.size());
+  cudaMalloc(&f1, hw1.size() * 2); cudaMalloc(&f2, hw2.size() * 2);
+  cudaMalloc(&ob, C * 4); cudaMalloc(&gm, C * 4); cudaMalloc(&bt, C * 4); cudaMalloc(&pr, hp.size() * 2);
+  cudaMemcpy(x, hx.data(), hx.size(), cudaMemcpyHostToDevice);
+  cudaMemcpy(w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+  cudaMemcpy(f1, hw1.data(), hw1.size() * 2, cudaMemcpyHostToDevice);
+  cudaMemcpy(f2, hw2.data(), hw2.size() * 2, cudaMemcpyHostToDevice);
+  const goutw90::TransW8 pk = goutw90::packTransE8(f1, f2, C, I, cudaStreamPerThread);
+  __nv_fp8_e4m3* w1 = reinterpret_cast<__nv_fp8_e4m3*>(pk.w1);
+  __nv_fp8_e4m3* w2 = reinterpret_cast<__nv_fp8_e4m3*>(pk.w2);
+  cudaMemcpy(ob, hob.data(), C * 4, cudaMemcpyHostToDevice);
+  cudaMemcpy(gm, hgm.data(), C * 4, cudaMemcpyHostToDevice);
+  cudaMemcpy(bt, hbt.data(), C * 4, cudaMemcpyHostToDevice);
+  cudaMemcpy(pr, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice);
+
+  using L = goutw90::LayWT<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, true, WRES>;
+  goutw90::ParamsT p{};
+  p.mx = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x, {(uint64_t)WD, rows, 1}, {(uint64_t)WD, rows * WD}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mp = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pr, {(uint64_t)C, (uint64_t)n, (uint64_t)n}, {(uint64_t)C * 2, (uint64_t)n * C * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mw = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w, {(uint64_t)WD, (uint64_t)C, 1}, {(uint64_t)WD, (uint64_t)C * WD}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mw1 = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w1, {(uint64_t)pk.cp, (uint64_t)2 * I, 1}, {(uint64_t)pk.cp, (uint64_t)2 * I * pk.cp}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mw2 = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w2, {(uint64_t)I, (uint64_t)C, 1}, {(uint64_t)I, (uint64_t)C * I}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.ob = ob; p.gmT = gm; p.btT = bt; p.eps = eps; p.iDim = I;
+  // lnSc is goutTrans3K's actScT, and it is 16, not 1. At 1 the normalised row reaches e4m3 with
+  // about three bits of mantissa AND the activation never comes near saturation - so a probe at 1
+  // cannot see a missing pre-quantisation scale. At 16 it can.
+  p.lnSc = 16.f;
+  p.hg   = 0.5f / (p.lnSc * pk.s1);     // tanh(a/2) at the gate's true scale
+  p.uInv = 4.f / (p.lnSc * pk.s1);      // = gout90's uInvH = 4*inv1Eff: sheds both scales BEFORE e4m3
+  p.io   = 1.f / (4.f * pk.s2);         // = gout90's inv2 = 1/(4*s2). All three constants now agree.
+  p.n = n; p.a0 = 0; p.tilesRow = (n + 63) / 64; p.tiles = n * p.tilesRow; p.tr = false; p.alpha = 1.f;
+  static bool at = false;
+  lf_tu::setSmemOnce((goutw90::goutwTransK<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, 0, WRES>), at, (size_t)L::SMEM, "goutwTransK");
+  goutw90::goutwTransK<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, 0, WRES>
+      <<<(unsigned)std::min((p.tiles + RG - 1) / RG, sms), L::NTHR, L::SMEM, cudaStreamPerThread>>>(p);
+  cudaStreamSynchronize(cudaStreamPerThread);
+  if (cudaError_t e = cudaGetLastError()) { printf("trans C=%-4d mode=%d CUDA %s\n", C, mode, cudaGetErrorString(e)); return 1; }
+
+  std::vector<__nv_bfloat16> got(hp.size());
+  cudaMemcpy(got.data(), pr, hp.size() * 2, cudaMemcpyDeviceToHost);
+  // --- the reference. Not the frozen projection reference: a new one, for a new kernel.
+  // The exact values the construction forces, derived rather than hard-coded.
+  // 4*SiLU(+-1/2) = 4 * a * sigma(a), before quantisation. The NEGATIVE branch is negative:
+  // sigma-only made both positive, which is the whole of the bug KITE found in 8078516332.
+  const float aPos = 1.24491866f, aNeg = -0.75508134f;
+  auto q4 = [](float v) { return (float)(__nv_fp8_e4m3)v; };
+  const float vPos = q4(aPos), vNeg = q4(aNeg);
+  size_t bad = 0, firstR = 0; int firstC = 0; float fw = 0, fh = 0;
+  for (size_t r = 0; r < rows; ++r) {
+    const int rr = (int)(r % R);
+    float m = 0.f, s2 = 0.f;
+    for (int c = 0; c < C; ++c) { const float v = pat(rr, c); m += v; s2 += v * v; }
+    m /= C; s2 /= C;
+    const float inv = 1.f / sqrtf(fmaxf(s2 - m * m, 0.f) + eps);
+    for (int c = 0; c < C; ++c) {
+      const int h = pick[c];
+      const float a = (pat(rr, gsrc[h]) - m) * inv * hgm[gsrc[h]];
+      const float b = (pat(rr, usrc[h]) - m) * inv * hgm[usrc[h]];
+      const float act = (b >= 0 ? 1.f : -1.f) * (a > 0 ? vPos : vNeg);
+      const float want = __bfloat162float(__float2bfloat16(pat(rr, c) + ((c & 1) ? -1.f : 1.f) * act * 0.25f));
+      const float have = __bfloat162float(got[r * C + c]);
+      if (want != have) { if (!bad) { firstR = r; firstC = c; fw = want; fh = have; } ++bad; }
+    }
+  }
+  // --- diagnosis, not scoring. The reference above is the SPEC and does not move. When it fails,
+  // this asks a narrow question: is the kernel computing the right formula over a PERMUTED channel
+  // or hidden index? Each candidate is a one-line transform of the index the reference reads; the
+  // one that explains every element names the bug. If none does, the fault is not a permutation.
+  if (bad) {
+    struct Cand { const char* name; int kind; };
+    const Cand cs[] = {{"channel j^1", 0}, {"channel j^2", 1}, {"channel j+-8 (group)", 2},
+                       {"channel halves swapped", 3}, {"hidden h^1", 4}, {"gate/up exchanged", 5},
+                       {"row rl <-> rl+8", 6}};
+    // What does the kernel actually ADD? With a one-hot W2 every update must be one of four
+    // values. If it is not, the contraction is not reading W2 as one-hot and the fault is in the
+    // operand layout, not in any index.
+    {
+      int inSet = 0, zero = 0, other = 0; float omin = 1e30f, omax = -1e30f;
+      for (size_t r = 0; r < rows && r < 64; ++r)
+        for (int c = 0; c < C; ++c) {
+          const float u = __bfloat162float(got[r * C + c]) - pat((int)(r % R), c);
+          if (u == 0.f) ++zero;
+          else if (fabsf(fabsf(u) - 0.3125f) < 1e-6f || fabsf(fabsf(u) - 0.1875f) < 1e-6f) ++inSet;
+          else { ++other; omin = fminf(omin, u); omax = fmaxf(omax, u); }
+        }
+      printf("       UPDATES over 64 rows: %d of the four legal values, %d zero, %d other", inSet, zero, other);
+      if (other) printf(" (range %+.4f .. %+.4f)", omin, omax);
+      printf("\n");
+    }
+    // Solve for what the kernel ACTUALLY read. Every update is a legal value, so for each output
+    // channel the seven rows give seven (sign of a, sign of b) constraints. Search every candidate
+    // (gate channel, up channel) pair for the one that satisfies all seven. That names the real
+    // index without another kernel build, and without guessing which permutation it might be.
+    {
+      printf("       SOLVED index per output channel (expected -> actual):\n");
+      float mm[R], iv[R];
+      for (int rr = 0; rr < R; ++rr) {
+        float m = 0.f, s2 = 0.f;
+        for (int c = 0; c < C; ++c) { const float v = pat(rr, c); m += v; s2 += v * v; }
+        m /= C; s2 /= C; mm[rr] = m; iv[rr] = 1.f / sqrtf(fmaxf(s2 - m * m, 0.f) + eps);
+      }
+      int shown = 0;
+      for (int c = 0; c < C && shown < 6; ++c) {
+        float obs[R];
+        for (int rr = 0; rr < R; ++rr)
+          obs[rr] = (__bfloat162float(got[(size_t)rr * C + c]) - pat(rr, c)) * ((c & 1) ? -2.f : 2.f);
+        int fg = -1, fu = -1, nsol = 0;
+        for (int gs = 0; gs < C && nsol < 3; ++gs)
+          for (int us = 0; us < C; ++us) {
+            bool ok = true;
+            for (int rr = 0; rr < R && ok; ++rr) {
+              const float a = (pat(rr, gs) - mm[rr]) * iv[rr] * hgm[gs];
+              const float b = (pat(rr, us) - mm[rr]) * iv[rr] * hgm[us];
+              const float e = (b >= 0 ? 1.f : -1.f) * (a > 0 ? vPos : vNeg);
+              if (fabsf(e - obs[rr]) > 1e-5f) ok = false;
+            }
+            if (ok) { if (!nsol) { fg = gs; fu = us; } ++nsol; }
+          }
+        const int h = pick[c];
+        if (fg >= 0 && (fg != gsrc[h] || fu != usrc[h])) {
+          printf("         col %3d (hidden %4d): gate %3d -> %3d   up %3d -> %3d%s\n",
+                 c, h, gsrc[h], fg, usrc[h], fu, nsol > 1 ? "   (ambiguous)" : "");
+          ++shown;
+        }
+      }
+      if (!shown) printf("         no single (gate, up) channel pair explains the data - not a channel permutation\n");
+    }
+    for (const Cand& cd : cs) {
+      size_t bd = 0;
+      for (size_t r = 0; r < rows && bd == 0; ++r) {
+        const int rr0 = (int)(r % R);
+        float m = 0.f, s2 = 0.f;
+        for (int c = 0; c < C; ++c) { const float v = pat(rr0, c); m += v; s2 += v * v; }
+        m /= C; s2 /= C;
+        const float inv = 1.f / sqrtf(fmaxf(s2 - m * m, 0.f) + eps);
+        const int rr = cd.kind == 6 ? (int)((r ^ 8) % R) : rr0;
+        for (int c = 0; c < C; ++c) {
+          int h = pick[c];
+          if (cd.kind == 4) h ^= 1;
+          int gs = gsrc[h], us = usrc[h];
+          if (cd.kind == 5) { const int t2 = gs; gs = us; us = t2; }
+          else if (cd.kind == 0) { gs ^= 1; us ^= 1; }
+          else if (cd.kind == 1) { gs ^= 2; us ^= 2; }
+          else if (cd.kind == 2) { gs ^= 8; us ^= 8; }
+          else if (cd.kind == 3) { gs ^= (C / 2); us ^= (C / 2); }
+          const float a = (pat(rr, gs) - m) * inv * hgm[gs];
+          const float b = (pat(rr, us) - m) * inv * hgm[us];
+          const float act = (b >= 0 ? 1.f : -1.f) * (a > 0 ? vPos : vNeg);
+          const float want2 = __bfloat162float(__float2bfloat16(pat(rr0, c) + ((c & 1) ? -1.f : 1.f) * act * 0.5f));
+          if (want2 != __bfloat162float(got[r * C + c])) { ++bd; break; }
+        }
+      }
+      if (bd == 0) printf("       DIAGNOSIS: the kernel's result is explained exactly by %s\n", cd.name);
+    }
+  }
+  printf("trans C=%-4d I=%-4d %s  smem=%6d  mismatches %zu of %zu", C, I,
+         mode == 0 ? "KITE zero-mean eps=0 " : "WARP nonzero-mean eps=3", L::SMEM, bad, rows * (size_t)C);
+  if (bad) printf("   first row %zu col %d: want %+.6f have %+.6f  <-- BUG", firstR, firstC, fw, fh);
+  printf("%s\n", bad ? "" : "   EXACT");
+  cudaFree(x); cudaFree(w); cudaFree(f1); cudaFree(f2); cudaFree(w1); cudaFree(w2); cudaFree(ob); cudaFree(gm); cudaFree(bt); cudaFree(pr);
+  return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   int dev, sms, bad = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
   const int n = argc > 1 ? atoi(argv[1]) : 128;
@@ -251,6 +490,20 @@ int main(int argc, char** argv) {
   // exact integer arithmetic over the REAL 448, so it fails if any of those three is wrong.
   bad += exactE8<320, 320, 2, 1, true >(n, sms, 0);   // Mol-1's dominant width, padded to 384
   bad += exactE8<448, 448, 1, 1, false>(n, sms, 0);
+  printf("\n-- the fused transition, exact through the e4m3 quantisation --\n");
+  // C=128 FIRST, and not as an afterthought. At 128 the row is ONE m64n128 block, so NBLK == 1 and
+  // the flattening of nb across column blocks - the one piece of the A-operand packing I invented
+  // rather than copied from gout90 - is not exercised at all. If 128 passes and 256 fails, the
+  // flattening is the bug; if both pass with the same packE8K permutation, it is not.
+  bad += exactTrans<128, 128, 3, 1, 3>(64, sms, 0);
+  bad += exactTrans<128, 128, 3, 1, 3>(64, sms, 1);
+  // C=320, Mol-1's dominant width: NBLK = 3 over a PADDED CP = 384, the streamed weight ring, and
+  // KITE's 8 rows. Across the four cases 512 taps read up channels >= 256 and 256 outputs land in
+  // the last PARTIAL block, so this is the case that exercises the padding (8078702843).
+  bad += exactTrans<320, 320, 1, 1, 3, false>(64, sms, 0);
+  bad += exactTrans<320, 320, 1, 1, 3, false>(64, sms, 1);
+  bad += exactTrans<256, 256, 2, 1, 3>(64, sms, 0);   // KITE: zero mean, eps 0, 1024 signatures
+  bad += exactTrans<256, 256, 2, 1, 3>(64, sms, 1);   // WARP: nonzero mean, eps 3 - catches a skipped centring
   printf("\n-- transpose consistency (no host reference involved) --\n");
   bad += transposeConsistent<half, 128, 128, 3, 2>(n, sms);
   bad += transposeConsistent<half, 256, 256, 2, 1>(n, sms);

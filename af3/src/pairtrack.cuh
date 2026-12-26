@@ -3788,6 +3788,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // A card of 132 SMs or more, where it was timed, and launches of 360,000 rows and up (n = 600 whole): a chunk of a few
           // rows would pay for the resident weight over few tiles (KITE).
 #if LF_GOUTW90 && defined(LF_AF3_MAIN_TU)
+          // GENIE: fuseT says the pair transition can ride along in the same kernel. It is armed
+          // only between the row and the column grid pass, so the row pass always takes the plain
+          // path here and only the column pass can fuse - the same discipline as gout90's.
+          const bool fuseT = goutw90::FUSE_TRANS.want && goutw90::FUSE_TRANS.iDim > 0;
           static const int gsms = [] { int d, s; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();
           if (!trOutChunk && C == 256 && Wd == 256 && heads == 8 && D == 32 && gsms >= 132 && prs >= (size_t)360000) {
             goutw90::Params gp{};
@@ -3800,6 +3804,26 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             gp.n = n; gp.a0 = (int)r0; gp.tilesRow = (n + 63) / 64;
             gp.tiles = (int)(prs / n) * gp.tilesRow; gp.tr = false;
             gp.alpha = 1.f / (gridOut8Sc * w8.second);
+            if (fuseT) {
+              goutw90::ParamsT tp{};
+              static_cast<goutw90::Params&>(tp) = gp;
+              const auto& ft = goutw90::FUSE_TRANS;
+              const goutw90::TransW8 pk = goutw90::packTransE8Cached(ft.W1, ft.W2, C, ft.iDim, STREAM);
+              const goutw90::TransScales sc = goutw90::transScales(pk);
+              // W1's k axis is PADDED to pk.cp so the 128-wide TMA boxes tile it at every width;
+              // W2's k axis is iDim, already a multiple of 128, so it needs none.
+              tp.mw1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.w1, { (uint64_t)pk.cp, (uint64_t)2 * ft.iDim, 1 },
+                                  { (uint64_t)pk.cp, (uint64_t)2 * ft.iDim * pk.cp }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              tp.mw2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.w2, { (uint64_t)ft.iDim, (uint64_t)C, 1 },
+                                  { (uint64_t)ft.iDim, (uint64_t)C * ft.iDim }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              tp.gmT = ft.gmT; tp.btT = ft.btT; tp.b1 = ft.b1; tp.b2 = ft.b2;
+              tp.iDim = ft.iDim; tp.eps = 1e-5f;
+              tp.lnSc = sc.lnSc; tp.hg = sc.hg; tp.uInv = sc.uInv; tp.io = sc.io;
+              if (goutw90::tu_launchGoutwTransE8(tp, C, Wd, gsms, STREAM)) {
+                goutw90::FUSE_TRANS.doneRows += prs;
+                continue;
+              }
+            }
             if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;
           }
 #endif
@@ -4247,6 +4271,28 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_TRANS = { true, false, false, 0, W(trP + ".inputLayerNormScale"), W(trP + ".inputLayerNormOffset"),
                                nullptr, nullptr, Wh(trP + ".transition1"), Wh(trP + ".transition2") };
       }
+#if LF_GOUTW90
+      // GENIE: the same fusion at the widths goutwTransK covers. gout90's gate above is C == 128
+      // with transition1 == 2*128*512 exactly; this is the wide sibling, with the hidden width READ
+      // from the weight rather than assumed, because 4*C is a convention and not a guarantee.
+      // Mutually exclusive with the block above by C, so only one of the two can ever arm.
+      else if (!isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) &&
+               !mg::splitting(pair) && PAIR16 && !RESIDUAL_INTO && hasW(trP + ".transition1") &&
+               hasW(trP + ".transition2") && (C == 256 || C == 320) && goutw90::envOnTrans()) {
+        const size_t l1 = lenW(trP + ".transition1");
+        const int iDim = (int)(l1 / (2 * (size_t)C));
+        if (l1 == (size_t)2 * C * iDim && iDim % 128 == 0 &&
+            lenW(trP + ".transition2") == (size_t)C * iDim) {
+          goutw90::FUSE_TRANS = {};
+          goutw90::FUSE_TRANS.want = true;
+          goutw90::FUSE_TRANS.gmT = W(trP + ".inputLayerNormScale");
+          goutw90::FUSE_TRANS.btT = W(trP + ".inputLayerNormOffset");
+          goutw90::FUSE_TRANS.W1 = Wh(trP + ".transition1");
+          goutw90::FUSE_TRANS.W2 = Wh(trP + ".transition2");
+          goutw90::FUSE_TRANS.iDim = iDim;
+        }
+      }
+#endif
       if (pairfuse80::onAmpere() && !((LF_GRID128_I8_SM80 || LF_TRANS128_I8_SM80) && int8Asked()) && PAIR16 && C == 128 && heads * D == 128 &&
           !isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) &&
           !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && hasW(trP + ".transition1") &&
@@ -4269,6 +4315,15 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if (pairfuse80::FUSE_TRANS.doneRows && !transDone80) { fprintf(stderr, "pairUpdates: partial goutTrans80 fusion\n"); lfExit(1); }
     transDone = transDone || transDone80;
     pairfuse80::FUSE_TRANS = {};
+#if LF_GOUTW90
+    // Same protocol for the wide form: all of it or none of it. A partial fusion would leave some
+    // rows transitioned and some not, which is a wrong answer rather than a slow one.
+    if (goutw90::FUSE_TRANS.doneRows) {
+      if (goutw90::FUSE_TRANS.doneRows != (size_t)n * n) { fprintf(stderr, "pairUpdates: partial goutwTrans fusion\n"); lfExit(1); }
+      transDone = true;
+    }
+    goutw90::FUSE_TRANS = {};
+#endif
     if (releaseBetween) releaseScratch({ "grid." });
   }
   if (!transDone) {
