@@ -116,33 +116,47 @@ struct LayWG {
   static_assert(PT == GSLOT, "goutw90_gin: the pair tile is no longer one ring slot - "
                              "the aliasing below assumes ROWS*128*2 == 16,384");
 
-  // ---- the dead-tile pool ---------------------------------------------------------------------
+  // ---- the dead-tile pool: the RING, and only the ring -------------------------------------
   //
-  // One pool, not two regions with an interleave: after the column loop the gathered and pair
-  // halves are equally dead, so staging takes the front of it and the ring takes the rest. The
-  // flat `XSTAGE + i * GSLOT` addressing this allows is what lets a slot's phase stay
-  // (g / GNSLOT) & 1 for the lifetime of the kernel, as LayWT's does.
-  static constexpr int DEAD   = RG * STG * B::TILE;      // dead only AFTER the nbi loop - see above
-  static constexpr int XSTAGE = RG * ROWS * B::CP;       // e4m3 A operand, all warpgroups
-  static constexpr int POOL_FREE = DEAD - XSTAGE;
-  static constexpr int MAXSLOT   = POOL_FREE / GSLOT;
+  // An earlier revision put the e4m3 staging in here too. WARP (#8124157775) asked where the
+  // centred A is actually held, which is the question that settles it: block b's centred rows are
+  // produced at nbi == b and the gin MMAs do not read them until after the loop, so they have to
+  // survive while st, sP AND the weights are all still live at nbi == b+1. The dead pool is not
+  // dead yet at that moment. A gets its own region; only the ring, which nothing touches until
+  // the loop is over, comes out of the dead bytes.
+  static constexpr int DEAD    = RG * STG * B::TILE;
+  static constexpr int MAXSLOT = DEAD / GSLOT;
 
-  static constexpr int NBLK   = B::CP / 128;             // column blocks - 1 ONLY at C == 128
+  static constexpr int NBLK = B::CP / 128;    // column blocks - 1 ONLY at C == 128
+
+  // THE LAST COLUMN BLOCK IS NEVER STAGED. When the nbi loop ends, block NBLK-1's output is still
+  // in the consumers' accumulator registers, so it can be centred and packed straight into the
+  // dead pool afterwards. Only NBLK-1 blocks need to survive the loop.
+  //
+  // At C == 128 that is NBLK-1 == 0 and A VANISHES. Which is the width lock stated exactly:
+  // gout90::FUSE_GIN is free at 128 not because 128 is small but because one column block means
+  // there is no earlier block to keep. Every wider pair width pays RG*ROWS*(CP-128) bytes for the
+  // privilege, and that is what costs three of the eight shapes a warpgroup.
+  static constexpr int ASZ = RG * ROWS * (B::CP - 128);
+
   static constexpr int HB_PER = ((NBLK - 1) * 128 + 128) * 4;   // (NBLK-1) H blocks + one B block
   static constexpr int HB     = GNSLOT * HB_PER;
-  static constexpr int MEANS  = RG * ROWS * NBLK * 4;    // per-row, per-block mean m_b
+  static constexpr int MEANS  = RG * ROWS * NBLK * 4;           // per-row, per-block mean m_b
 
-  // XSTAGE is RG*64*CP with CP a multiple of 128, so it is a multiple of 8,192 and the ring base
-  // inherits the block's 1024 alignment for free. B::SMEM does not - it ends in barrier words and
-  // a 960-byte pad, 165,368 at C=128/RG=3/STG=2, not even 16-byte aligned - so the spill region is
-  // rounded up explicitly. A misaligned cp.async.bulk destination is an immediate
-  // `misaligned address`, and 1024 rather than 16 because that is what the TMA's swizzle wants.
-  static_assert(XSTAGE % 1024 == 0, "goutw90_gin: staging is not 1024-aligned, so the ring base is not either");
-  static constexpr int G_O    = (B::SMEM + 1023) & ~1023;   // streamed H/B
-  static constexpr int M_O    = G_O + HB;                   // row means
+  // B::SMEM ends in barrier words and a 960-byte pad - 165,368 at C=128/RG=3/STG=2, not even
+  // 16-byte aligned - so everything after it is rounded up explicitly. 1024 rather than the 16 a
+  // bulk copy needs, because A is an MMA operand read through a swizzled descriptor and the whole
+  // smem block is declared __align__(1024) precisely so its TMA destinations inherit that.
+  static constexpr int A_O    = (B::SMEM + 1023) & ~1023;
+  static constexpr int G_O    = A_O + ASZ;                      // streamed H/B
+  static constexpr int M_O    = G_O + HB;
   static constexpr int GBAR_O = M_O + MEANS;
   static constexpr int SMEM   = GBAR_O + (2 * GNSLOT + 2) * 8;
   static constexpr int NTHR   = B::NTHR + 128;        // + the TMA producer warpgroup
+
+  // ASZ is RG*ROWS*(CP-128) with CP a multiple of 128, so it is a multiple of 64*128 = 8,192 and
+  // G_O inherits A_O's alignment rather than needing its own round-up.
+  static_assert(ASZ % 1024 == 0, "goutw90_gin: the A region is not a whole number of 1024-byte units");
 
   static_assert(!CHECK || SMEM <= 232448,
                 "goutw90_gin: this (C, RG, GNSLOT) does not close");
@@ -151,8 +165,7 @@ struct LayWG {
   static_assert(!CHECK || GNSLOT <= MAXSLOT,
                 "goutw90_gin: the ring does not fit in the dead tile pool");
   // Lookahead is the whole point of the exercise. One slot is a ring the producer can never run
-  // ahead of, which is exactly the configuration that cost stage 1 +12.12% at this width; refuse
-  // to build it by accident.
+  // ahead of, which is exactly the configuration that cost stage 1 +12.12% at this width.
   static_assert(!CHECK || GNSLOT >= 2,
                 "goutw90_gin: a one-slot ring has no lookahead - that is the configuration that cost stage 1 +12.12%");
 
@@ -194,15 +207,16 @@ struct LayWG {
   static constexpr int NSLOT = GNSLOT;
   static constexpr int SLOT  = GSLOT;
 
-  // Warpgroup wg's e4m3 staging: ROWS x CP of LayerNormed, packed, swizzled pair rows.
-  static __device__ __forceinline__ unsigned char* stage(unsigned char* smem, int wg) {
-    return smem + wg * ROWS * B::CP;
+  // Warpgroup wg's centred e4m3 A operand, blocks 0 .. NBLK-2. Block NBLK-1 is not here: it comes
+  // out of the live accumulators after the loop.
+  static __device__ __forceinline__ unsigned char* aStage(unsigned char* smem, int wg) {
+    return smem + A_O + wg * ROWS * (B::CP - 128);
   }
-  // Ring slot i: one 128k x 128n e4m3 weight block, flat stride, all inside the dead pool.
+  // Ring slot i: one 128k x 128n e4m3 weight block, flat stride, entirely inside the dead pool.
   static __device__ __forceinline__ unsigned char* slot(unsigned char* smem, int i) {
-    return smem + XSTAGE + i * GSLOT;
+    return smem + i * GSLOT;
   }
-  // The H and B columns that ride with slot i: (NBLK-1) blocks of H then one of B, 128 floats each.
+  // The H and B columns riding with slot i: (NBLK-1) blocks of H then one of B, 128 floats each.
   static __device__ __forceinline__ float* hb(unsigned char* smem, int i) {
     return (float*)(smem + G_O + i * HB_PER);
   }

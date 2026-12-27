@@ -279,7 +279,7 @@ void runCase(const uint8_t* dSrc, const std::vector<uint8_t>& hSrc, int nRow, in
       want += row * (uint32_t)RG;
     }
   const bool ok = got == want;
-  printf("  -> dead=%d stage=%d maxslot=%d smem=%d  %s\n", L::DEAD, L::XSTAGE, L::MAXSLOT, L::SMEM, ok ? "EXACT" : "MISMATCH");
+  printf("  -> dead=%d A=%d maxslot=%d smem=%d  %s\n", L::DEAD, L::ASZ, L::MAXSLOT, L::SMEM, ok ? "EXACT" : "MISMATCH");
   if (ok) ++g_pass; else ++g_fail;
 }
 
@@ -300,7 +300,7 @@ int main() {
   // The shapes below are the goutw90K instantiations the shipped TU actually builds, read off the
   // binary with cuobjdump rather than assumed. Two things that assumption gets wrong:
   //   * WD is heads*D and is INDEPENDENT of C - C=256 ships with WD 128, 256, 384 and 512.
-  //   * STG is 2 at C=128 and 1 everywhere else, so ALIASED = RG*STG is 6 there and RG elsewhere.
+  //   * STG is 2 at C=128 and 1 everywhere else, so DEAD = RG*STG*TILE is doubled there.
   // Getting either wrong sizes a layout that is not the one that runs. (A first pass used bf16
   // and WD=128 throughout and every wide case came out over budget - a 2-byte weight with
   // NWCOPY=RG copies is a different kernel.)
@@ -315,47 +315,43 @@ int main() {
   //                   320  320   64   4   1   no   3    3
   //                   384  384   64   2   1  yes   0    1
   //                   512  512   64   3   1   no   4    4
-  // Per-shape config for the fused kernel. NSLOT is the FULL dead-pool depth (DEAD - XSTAGE)
-  // / 16,384, because a slot that comes out of dead bytes is free and leaving it unused is just
-  // lookahead thrown away.
+  // Per-shape config for the fused kernel, from the layout arithmetic in goutw90_gin.cuh.
   //
   // Three shapes carry WRES 1 -> 0, the streamed-projection arm KITE (#8124050183) and WARP
-  // (#8124062605, "arm2") both proposed. They are the three whose shipped LayW is already ~231 KB
-  // resident - 256/256 at 231,408, 256/512 at 231,384, 384 at 231,896 - so even though the ring
-  // and the staging are free, the H/B columns and the barrier array alone put them over. Streaming
-  // the projection block costs refills and buys 60-98 KB. The other five are unchanged.
+  // (#8124062605) both proposed: they are the ones whose shipped LayW is already ~231 KB with the
+  // projection block resident, so the independent A region alone puts them over.
   //
-  // 256/256 is WBUF=KSP=2, not 3: KSL is WDP/128 = 2 there, and KSL/KSP with KSP=3 is zero, which
+  // Three lose a warpgroup - 256/256 5->4, 320 4->3, 512 3->2 - and that is the real price of the
+  // fusion at width, not a budget failure. A, the centred rows of the earlier column blocks, is
+  // RG*ROWS*(CP-128), so it scales with BOTH the warpgroup count and the width. It is zero at
+  // C=128, which is why the shipped C=128 fusion never had to pay it.
+  //
+  // 256/256 is WBUF=KSP=1, not 3: KSL is WDP/128 = 2 there, and KSL/KSP with KSP=3 is zero, which
   // sizes a weight segment of nothing and silently builds a kernel with no weights at all.
-  printf("-- the eight shipped shapes at their fused config, full dead-pool ring depth --\n");
-  runCase<128, 128, 3, 2, true,  0, 1, 7>(dSrc, hSrc, nRow, nTile);
-  runCase<256, 128, 5, 1, true,  0, 1, 2>(dSrc, hSrc, nRow, nTile);
-  runCase<256, 256, 5, 1, false, 2, 2, 5>(dSrc, hSrc, nRow, nTile);
-  runCase<256, 384, 3, 1, true,  0, 1, 4>(dSrc, hSrc, nRow, nTile);
-  runCase<256, 512, 2, 1, false, 4, 4, 4>(dSrc, hSrc, nRow, nTile);
-  runCase<320, 320, 4, 1, false, 3, 3, 4>(dSrc, hSrc, nRow, nTile);
-  runCase<384, 384, 2, 1, false, 3, 3, 2>(dSrc, hSrc, nRow, nTile);
-  runCase<512, 512, 3, 1, false, 4, 4, 3>(dSrc, hSrc, nRow, nTile);
+  printf("-- the eight shipped shapes at their fused config --\n");
+  runCase<128, 128, 3, 2, true , 0, 1, 4>(dSrc, hSrc, nRow, nTile);
+  runCase<256, 128, 5, 1, true , 0, 1, 4>(dSrc, hSrc, nRow, nTile);
+  runCase<256, 256, 4, 1, false, 1, 1, 4>(dSrc, hSrc, nRow, nTile);
+  runCase<256, 384, 3, 1, false, 1, 1, 4>(dSrc, hSrc, nRow, nTile);
+  runCase<256, 512, 2, 1, false, 1, 1, 4>(dSrc, hSrc, nRow, nTile);
+  runCase<320, 320, 3, 1, false, 3, 3, 3>(dSrc, hSrc, nRow, nTile);
+  runCase<384, 384, 2, 1, false, 1, 1, 4>(dSrc, hSrc, nRow, nTile);
+  runCase<512, 512, 2, 1, false, 4, 4, 4>(dSrc, hSrc, nRow, nTile);
 
-  // Control: the SAME shape with no setmaxnreg at all. If this passes where the setmaxnreg arm
-  // hangs, the protocol is right and the register split is what RG=5 cannot afford. This is how
-  // the CTA-pool register bug was isolated rather than guessed at.
+  // Control: the SAME shape with no setmaxnreg at all. If this passes where a setmaxnreg arm
+  // hangs, the protocol is right and the register split is at fault. This is how the CTA-pool
+  // register bug was isolated rather than guessed at.
   printf("-- control: RG=5 with no setmaxnreg --\n");
-  runCase<256, 128, 5, 1, true,  0, 1, 2, false>(dSrc, hSrc, nRow, nTile);
+  runCase<256, 128, 5, 1, true , 0, 1, 4, false>(dSrc, hSrc, nRow, nTile);
 
-  // 384 RG=2 affords EXACTLY two slots (DEAD 81,920 - staging 49,152 = 32,768). It is the shape
-  // with no margin, so it is the one that catches an off-by-one in the pool arithmetic, and the
-  // one WARP predicted "two 16,384 B slots fit" for from the same decomposition.
-  printf("-- the tight shape: 384 at exactly its two slots, and one slot below --\n");
-  runCase<384, 384, 2, 1, false, 3, 3, 2>(dSrc, hSrc, 1, 23);
-  runCase<256, 128, 5, 1, true,  0, 1, 2>(dSrc, hSrc, 1, 23);
-
-  printf("-- dry shapes: one tile row, and rows shorter than the ring --\n");
-  runCase<320, 320, 4, 1, false, 3, 3, 4>(dSrc, hSrc, 1, 23);
-  runCase<320, 320, 4, 1, false, 3, 3, 4>(dSrc, hSrc, 3, 1);
-  runCase<320, 320, 4, 1, false, 3, 3, 4>(dSrc, hSrc, 3, 2);
-  runCase<512, 512, 3, 1, false, 4, 4, 3>(dSrc, hSrc, 3, 2);
-  runCase<128, 128, 3, 2, true,  0, 1, 7>(dSrc, hSrc, 7, 1);
+  // 320 RG=3 has 1,216 bytes of margin, the least of any shape, so it is the one that catches an
+  // off-by-one in the pool arithmetic.
+  printf("-- the tight shape, and short rows --\n");
+  runCase<320, 320, 3, 1, false, 3, 3, 3>(dSrc, hSrc, 1, 23);
+  runCase<320, 320, 3, 1, false, 3, 3, 3>(dSrc, hSrc, 3, 1);
+  runCase<320, 320, 3, 1, false, 3, 3, 3>(dSrc, hSrc, 3, 2);
+  runCase<512, 512, 2, 1, false, 4, 4, 4>(dSrc, hSrc, 3, 2);
+  runCase<128, 128, 3, 2, true , 0, 1, 4>(dSrc, hSrc, 7, 1);
 
   cudaFree(dSrc);
   printf("\n%d exact, %d failed -- %s\n", g_pass, g_fail, g_fail ? "FAILURES" : "all exact");
