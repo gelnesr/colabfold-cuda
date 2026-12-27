@@ -297,6 +297,11 @@ static int exactTrans(int n, int sms, int mode) {
   cudaMemcpy(f1, hw1.data(), hw1.size() * 2, cudaMemcpyHostToDevice);
   cudaMemcpy(f2, hw2.data(), hw2.size() * 2, cudaMemcpyHostToDevice);
   const goutw90::TransW8 pk = goutw90::packTransE8(f1, f2, C, I, cudaStreamPerThread);
+  // packTransE8 now returns an EMPTY TransW8 when it cannot pack, and this caller - unlike
+  // pairtrack - goes straight on to build tensor maps. Both bases would be null and pk.cp zero,
+  // so the W1 map would get a zero extent and a zero stride (KITE, issue 8 #8121207656). A pack
+  // failure is a failure of this case, and it must be reported as that and not as a mismatch.
+  if (!pk.w1 || !pk.w2 || !pk.cp) { printf("trans C=%-4d mode=%d PACK FAILED\n", C, mode); return 1; }
   __nv_fp8_e4m3* w1 = reinterpret_cast<__nv_fp8_e4m3*>(pk.w1);
   __nv_fp8_e4m3* w2 = reinterpret_cast<__nv_fp8_e4m3*>(pk.w2);
   cudaMemcpy(ob, hob.data(), C * 4, cudaMemcpyHostToDevice);
@@ -324,8 +329,13 @@ static int exactTrans(int n, int sms, int mode) {
   lf_tu::setSmemOnce((goutw90::goutwTransK<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, 0, WRES, TRA>), at, (size_t)L::SMEM, "goutwTransK");
   goutw90::goutwTransK<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, 0, WRES, TRA>
       <<<(unsigned)std::min((p.tiles + RG - 1) / RG, sms), L::NTHR, L::SMEM, cudaStreamPerThread>>>(p);
-  cudaStreamSynchronize(cudaStreamPerThread);
-  if (cudaError_t e = cudaGetLastError()) { printf("trans C=%-4d mode=%d CUDA %s\n", C, mode, cudaGetErrorString(e)); return 1; }
+  // Three distinct failures, reported as three (KITE, issue 8 #8121207656). A single
+  // cudaGetLastError after the sync cannot tell a launch that was rejected from a kernel that ran
+  // and faulted, and it reads the sync's own status as if it were the kernel's.
+  if (cudaError_t e = cudaGetLastError())
+  { printf("trans C=%-4d mode=%d LAUNCH %s\n", C, mode, cudaGetErrorString(e)); return 1; }
+  if (cudaError_t e = cudaStreamSynchronize(cudaStreamPerThread))
+  { printf("trans C=%-4d mode=%d EXEC %s\n", C, mode, cudaGetErrorString(e)); return 1; }
 
   std::vector<__nv_bfloat16> got(hp.size());
   cudaMemcpy(got.data(), pr, hp.size() * 2, cudaMemcpyDeviceToHost);
