@@ -104,16 +104,22 @@ struct LayWG {
   // and the kernel dies with `misaligned address`. 128 because that is what the TMA's swizzle
   // wants, not merely the 16 the bulk copy needs.
   //
-  // Nothing sits at G_O unless the ring outgrows the aliased region (GRES == 0 otherwise), so for
-  // every shape that ships today this padding costs at most 127 bytes and changes nothing. It was
-  // found only because the probe was made to reach GNSLOT > ALIASED deliberately, at C=128, the
-  // one shipped shape with the margin to get there.
-  // 1024, not 128. Every aliased slot is 1024-aligned for free - XT and TILE are both multiples
-  // of 1024 at every shipped width - so the spill region is the only place a slot can land on a
-  // weaker boundary, and at C=128 it landed on 512 mod 1024 and the kernel died with a misaligned
-  // address. The whole smem block is declared __align__(1024) precisely so the TMA destinations
-  // inherit it; a region carved out of it with a 128-byte round-up quietly opts out of that.
-  static constexpr int G_O = (B::SMEM + 1023) & ~1023;
+  // 1024, not 128, and only WHEN NEEDED.
+  //
+  // 1024 because every aliased slot is 1024-aligned for free - XT and TILE are both multiples of
+  // 1024 at every shipped width - so the spill region is the only place a slot can land on a
+  // weaker boundary. At C=128 the seventh slot landed on 512 mod 1024 and the kernel died with
+  // `misaligned address`. The whole smem block is declared __align__(1024) precisely so the TMA
+  // destinations inherit it; a region carved out of it with a 128-byte round-up quietly opts out.
+  //
+  // Conditional because nothing is placed at G_O at all unless the ring outgrows the aliased
+  // region - GRES is 0 otherwise - and a pad for an empty region is not free. Applying the 1024
+  // round-up unconditionally cost C=384/RG=2 its ring outright: that shape sits 48 bytes under
+  // the 232,448 budget, and a pad it had no use for put it 48 bytes over. Where GRES is 0 the
+  // only thing that follows G_O is the barrier array, which needs 8.
+  //
+  // So the alignment is paid exactly where a slot is addressed from it, and nowhere else.
+  static constexpr int G_O = (GRES > 0) ? ((B::SMEM + 1023) & ~1023) : ((B::SMEM + 7) & ~7);
   // Two barriers a slot (filled / drained), plus rBar for "the ring's bytes are ours again" and
   // xBar for the end-of-row rendezvous before the epilogue overwrites the aliased bytes.
   static constexpr int GBAR_O = G_O + GRES;
@@ -213,7 +219,8 @@ struct LayWG {
   // Checked rather than trusted: both arms of slot() must land on 1024 at every shape.
   static_assert(!CHECK || B::XT % 1024 == 0, "goutw90_gin: the gathered tile is not 1024-aligned, so the aliased slots are not either");
   static_assert(!CHECK || B::TILE % 1024 == 0, "goutw90_gin: the tile stride is not 1024-aligned");
-  static_assert(!CHECK || G_O % 1024 == 0, "goutw90_gin: the spill region is not 1024-aligned");
+  static_assert(!CHECK || GRES == 0 || G_O % 1024 == 0,
+                "goutw90_gin: the spill region is not 1024-aligned");
 
   static __device__ __forceinline__ unsigned char* slot(unsigned char* smem, int s) {
     return (GRA && s < ALIASED) ? smem + s * B::TILE + B::XT
