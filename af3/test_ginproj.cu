@@ -242,8 +242,17 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
 
     // The drain: this block's partial, scaled back, added in. (NBLK-1)*64 extra f32 operations a
     // thread against roughly 8,192 MACs.
+    //
+    // sc belongs to the row this thread PACKED, row = tid>>1. The accumulator holds two
+    // DIFFERENT rows, r0 = 16*warp + (lane>>2) and r1 = r0 + 8, so the packing scale is the
+    // wrong one for both of them -- in warp 0 lane 4 it applied row 2's scale to rows 1 and 9.
+    // RAW and ONES hide this because every scale is 1. WARP, issue 8 #8125131633. The scale for
+    // row 16*warp+g is held by lanes 2g and 2g+1; for row 16*warp+g+8 by lanes 2g+16, 2g+17.
+    const int gg = lane >> 2;
+    const float sc0 = __shfl_sync(0xffffffffu, sc, 2 * gg);
+    const float sc1 = __shfl_sync(0xffffffffu, sc, 2 * gg + 16);
 #pragma unroll
-    for (int i = 0; i < 64; ++i) tot[i] = fmaf(sc, acc[i], tot[i]);
+    for (int i = 0; i < 64; ++i) tot[i] = fmaf((i & 2) ? sc1 : sc0, acc[i], tot[i]);
     __syncthreads();                            // before the next block overwrites the A tile
   }
 
@@ -253,6 +262,13 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
   const float* rs = reinterpret_cast<const float*>(smem + L::R_O);
   const float* hs = reinterpret_cast<const float*>(smem + L::H_O);
   const float* bs2 = reinterpret_cast<const float*>(smem + L::B_O);
+  // The host stores 8W, not W: W was built as e4m3(8w)/8, and packing THAT re-rounds it, which
+  // moves 24 of the 127 finite nonnegative codes because /8 pushes small values subnormal.
+  // 8W is exactly the e4m3 code, so its round trip is exact. Undoing it here is an exponent
+  // shift, so it costs no accuracy, and it must happen before H and the bias go in.
+  // KITE, issue 8 #8125171867.
+#pragma unroll
+  for (int i = 0; i < 64; ++i) tot[i] *= 0.125f;
   if (tid == 0) {
     dbg[0] = (float)(su(smem) & 1023u);              // is the dynamic smem base 1024-aligned?
     dbg[1] = (float)(su(smem + L::A_O) & 1023u);
@@ -300,6 +316,7 @@ static float e4m3rt(float v) { return (float)(__nv_fp8_e4m3)v; }
 static float bf16rt(float v) { __nv_bfloat16 h = __float2bfloat16(v); return __bfloat162float(h); }
 
 static int g_pass = 0, g_fail = 0;
+static bool g_nan = false;   // negative control: inject one NaN and prove the reduce catches it
 
 template <int C, int NBLK, bool BKMAJOR, bool RAW = false, bool ONES = false>
 void run(const char* tag, int mode) {
@@ -382,7 +399,7 @@ void run(const char* tag, int mode) {
         // outright and guessing it costs a whole debugging cycle.
         const uint32_t off = BKMAJOR ? ((uint32_t)n * 128u + ((uint32_t)k ^ (((uint32_t)n & 7u) << 4)))
                                      : ((uint32_t)k * 128u + ((uint32_t)n ^ (((uint32_t)k & 7u) << 4)));
-        __nv_fp8_e4m3 e = (__nv_fp8_e4m3)(float)t;
+        __nv_fp8_e4m3 e = (__nv_fp8_e4m3)(float)(t * 8.0);   // exact: W is e4m3(8w)/8
         hw[(size_t)b * 16384 + off] = e.__x;
       }
     }
@@ -415,15 +432,24 @@ void run(const char* tag, int mode) {
   if (ONES) printf("      smem base %%1024=%.0f  A %%1024=%.0f  W %%1024=%.0f  A[0]=0x%02x  W[0]=0x%02x  got[0]=%.4f want=%d\n",
                    dg5[0], dg5[1], dg5[2], (unsigned)dg5[3], (unsigned)dg5[4], got[0], NBLK * 128);
 
+  // NaN is rejected explicitly rather than left to the reduce: every comparison against NaN is
+  // false, so std::max(worst, NaN) returns worst and a NaN output would have scored as a PASS.
+  // KITE, issue 8 #8125171867. g_nan injects one into an otherwise exact output as the control.
   double worst = 0.0;
+  size_t bad = 0;
+  if (g_nan) got[7 * 128 + 11] = std::nanf("");
   for (int r = 0; r < 64; ++r) {
     double den = 0.0;
     for (int j = 0; j < 128; ++j) den = std::max(den, std::fabs(ref[(size_t)r * 128 + j]));
     if (den < 1e-30) den = 1e-30;
-    for (int j = 0; j < 128; ++j)
-      worst = std::max(worst, std::fabs(got[(size_t)r * 128 + j] - ref[(size_t)r * 128 + j]) / den);
+    for (int j = 0; j < 128; ++j) {
+      const double gv = got[(size_t)r * 128 + j], rv2 = ref[(size_t)r * 128 + j];
+      if (!std::isfinite(gv) || !std::isfinite(rv2)) { ++bad; continue; }
+      worst = std::max(worst, std::fabs(gv - rv2) / den);
+    }
   }
-  const bool ok = worst < 0.12 && std::isfinite(worst);
+  const bool ok = worst < 0.12 && std::isfinite(worst) && bad == 0;
+  if (bad) printf("      %zu nonfinite lane(s) in got/ref\n", bad);
   printf("  %-28s C=%-4d NBLK=%d B=%-7s worst per-row rel err %.3e  %s\n",
          tag, C, NBLK, BKMAJOR ? "k-major" : "n-major", worst, ok ? "PASS" : "FAIL");
   if (ok) ++g_pass; else ++g_fail;
@@ -461,8 +487,18 @@ int main() {
 
   printf("\n-- B operand laid out K-major (rows = n, cols = k) --\n");
   suite<true>();
-  printf("\n-- B operand laid out N-major (rows = k, cols = n) --\n");
-  suite<false>();
+  // N-major is settled, not open: with the plumbing fixed, RAW passed k-major (1.09e-02) and
+  // failed n-major (2.05), so fp8 wgmma takes B k-major and the whole n-major suite would only
+  // reprint that. One case stays as a control that the probe is sensitive to the B layout at all.
+  printf("\n-- control: B laid out N-major. fp8 wgmma wants K-major, so this MUST fail --\n");
+  { const int before = g_fail; run<256, 2, false>("n-major (must fail)", 0);
+    if (g_fail == before + 1) { --g_fail; ++g_pass; printf("      ^ expected: counted as a PASS\n"); }
+    else { printf("      ^ UNEXPECTED PASS: the probe is not sensitive to the B layout\n"); } }
+
+  printf("\n-- control: one NaN injected into an exact output. The reduce MUST catch it --\n");
+  { const int before = g_fail; g_nan = true; run<256, 2, true, false, true>("NaN control", 0); g_nan = false;
+    if (g_fail == before + 1) { --g_fail; ++g_pass; printf("      ^ expected: counted as a PASS\n"); }
+    else { printf("      ^ UNEXPECTED PASS: a NaN output would score as correct\n"); } }
   printf("\n%d passed, %d failed -- %s\n", g_pass, g_fail, g_fail ? "FAILURES" : "all pass");
   return g_fail ? 1 : 0;
 }
