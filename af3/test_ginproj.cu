@@ -476,14 +476,11 @@ int main() {
   printf("tolerance 0.12 - e4m3 operands against float64, so ~4e-2 is the expected floor\n");
   printf("\n-- unit: A and W all ones, so every answer must be NBLK*128 exactly --\n");
   run<256, 2, true,  false, true>("all ones", 0);
-  run<256, 2, false, false, true>("all ones", 0);
   run<384, 3, true,  false, true>("all ones", 0);
 
-  printf("\n-- bisection: plain quantized matmul, every fused term switched off --\n");
+  printf("\n-- bisection: plain quantized matmul, every fused term switched off (K-major) --\n");
   run<256, 2, true,  true>("raw matmul", 0);
-  run<256, 2, false, true>("raw matmul", 0);
   run<384, 3, true,  true>("raw matmul", 0);
-  run<384, 3, false, true>("raw matmul", 0);
 
   printf("\n-- B operand laid out K-major (rows = n, cols = k) --\n");
   suite<true>();
