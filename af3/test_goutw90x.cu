@@ -644,6 +644,26 @@ int main(int argc, char** argv) {
   bad += exactTrans<320, 320, 1, 1, 3, false>(64, 8, 1);
   bad += exactTrans<320, 320, 1, 1, 3, false>(65, sms, 0);
   bad += exactTrans<320, 320, 1, 1, 3, false>(65, 8, 1);
+  // GENIE 2026-12-27: the two deeper 320 rings now reachable at runtime as LF_T320 1 and 2. The
+  // shipping arm has ZERO groups of lookahead because NSLOT == NBLK == 3; these alias the ring
+  // into the dead pair tiles, which is a layout the 320 width has never run. Aliasing is where a
+  // depth change can go wrong - the ring now overlaps bytes the epilogue writes - so each arm gets
+  // both probes, the re-arm (sms=8) and the partial tile (n=65) before it is timed, not after.
+  // Arm 1, the DEPTH control KITE and WARP both asked for: six slots with the layout otherwise
+  // unchanged, so a timing delta against 3/false is depth and nothing else.
+  bad += exactTrans<320, 320, 1, 1, 6, false, false>(64, sms, 0);
+  bad += exactTrans<320, 320, 1, 1, 6, false, false>(64, sms, 1);
+  bad += exactTrans<320, 320, 1, 1, 6, false, false>(64, 8, 1);
+  bad += exactTrans<320, 320, 1, 1, 6, false, false>(65, sms, 0);
+  // Arms 2 and 3 add the aliasing on top.
+  bad += exactTrans<320, 320, 1, 1, 6, false, true>(64, sms, 0);
+  bad += exactTrans<320, 320, 1, 1, 6, false, true>(64, sms, 1);
+  bad += exactTrans<320, 320, 1, 1, 6, false, true>(64, 8, 1);
+  bad += exactTrans<320, 320, 1, 1, 6, false, true>(65, sms, 0);
+  bad += exactTrans<320, 320, 1, 1, 8, false, true>(64, sms, 0);
+  bad += exactTrans<320, 320, 1, 1, 8, false, true>(64, sms, 1);
+  bad += exactTrans<320, 320, 1, 1, 8, false, true>(64, 8, 1);
+  bad += exactTrans<320, 320, 1, 1, 8, false, true>(65, sms, 0);
   printf("\n-- transpose consistency (no host reference involved) --\n");
   bad += transposeConsistent<half, 128, 128, 3, 2>(n, sms);
   bad += transposeConsistent<half, 256, 256, 2, 1>(n, sms);

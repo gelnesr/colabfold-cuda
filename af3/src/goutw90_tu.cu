@@ -337,6 +337,17 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
 // nonzero-mean eps 3) at production scales, with the sigma-only and uInv=1 negative controls run
 // against the same reference. Wd == C only: the probe sweep covers no other Wd, and an unproved
 // shape must not reach a user's fold.
+// Which C=320 ring depth to launch. Read once; 0 (the shipping layout) whenever LF_T320 is unset
+// or unparseable, so the default path cannot be changed by a typo in the environment.
+static inline int t320Arm() {
+  static const int v = [] {
+    const char* s = getenv("LF_T320");
+    if (!s || s[0] < '0' || s[0] > '3' || s[1] != 0) return 0;
+    return s[0] - '0';
+  }();
+  return v;
+}
+
 bool tu_launchGoutwTransE8(const ParamsT& p, int C, int Wd, int sms, cudaStream_t stream) {
   if (p.n < 256) return false;          // same launch-bound floor as the projection
   auto go = [&](auto cc, auto ww, auto rr, auto ss, auto nn, auto wr, auto ta) {
@@ -369,6 +380,51 @@ bool tu_launchGoutwTransE8(const ParamsT& p, int C, int Wd, int sms, cudaStream_
   // NSLOT*SLOT == RG*PT identically, so the ring costs nothing and lookahead becomes RG-1 = 1
   // WHOLE group at every width - where NSLOT=3 gave only 0.5 of a group at C=256 and 0 at 320.
   GOUTWT_CASE(256, 256, 2, 1, 4, true,  true)     // SMEM 170,072  - Protenix-2, NBLK 2, aliased ring
+  // GENIE 2026-12-27: the 320 ring depth as RUNTIME arms off ONE binary, so an ABBA between them
+  // carries no build difference at all. Arm 0 is the shipping layout and is the default, so a fold
+  // with LF_T320 unset is byte-identical to one built without this block.
+  //
+  // Sizes are LayWT::SMEM read off directly, no GPU and no benchmark involved. Budget 232,448 B:
+  //
+  //   arm 0  NSLOT=3 TRA=false  179,800 B   0.00 groups of lookahead   <- shipping, the default
+  //   arm 1  NSLOT=6 TRA=false  229,000 B   1.00 group    DEPTH alone
+  //   arm 2  NSLOT=6 TRA=true   179,848 B   1.00 group    depth + ALIASING
+  //   arm 3  NSLOT=8 TRA=true   212,648 B   1.67 groups   deeper still
+  //
+  // The arms are ordered so each comparison moves ONE thing. 1 against 0 is depth with the layout
+  // fixed; 2 against 1 is aliasing at fixed depth; 3 against 2 is more depth. The obvious cheap
+  // arm - 6/true, at 48 bytes over shipping - confounds the two, because TRA does not only move
+  // bytes: it adds a barSync and an xBar arrive/wait before the epilogue even at RG1, and it moves
+  // TR_O/W_O from 122,880/73,728 to 24,576/122,880 (KITE #8122011763, WARP #8122054275, who both
+  // asked for 6/false as the control and were right).
+  //
+  // Zero lookahead is not a figure of speech. At 320 NBLK is 3 and NSLOT is 3, so every gate, up
+  // and W2 group needs ALL of the ring and the producer can never run a group ahead (WARP
+  // #8121410148; my own comment above already said "0 at 320" and I never acted on it).
+  //
+  // RG > 1 does not fit THIS layout - the cheapest legal RG=2 form is 253,592 B, 21,144 over. That
+  // is a fact about the layout and not about the width, and I stated it too strongly as
+  // "structurally single-warpgroup". WARP #8122054275 shows the way out: both math groups issue
+  // the SAME three slab loads with identical coordinates, so one shared 49,152 B block per CTA
+  // replaces two private copies at 98,304 B, which brings RG2/TRA=true to 204,440 B at 6 slots.
+  // Upstream already has that mechanism in LayW's WBUF/WSHARE. Not wired here yet.
+  if (C == 320 && Wd == 320) {
+    switch (t320Arm()) {
+      case 1: return go(std::integral_constant<int, 320>{}, std::integral_constant<int, 320>{},
+                        std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{},
+                        std::integral_constant<int, 6>{}, std::integral_constant<bool, false>{},
+                        std::integral_constant<bool, false>{});
+      case 2: return go(std::integral_constant<int, 320>{}, std::integral_constant<int, 320>{},
+                        std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{},
+                        std::integral_constant<int, 6>{}, std::integral_constant<bool, false>{},
+                        std::integral_constant<bool, true>{});
+      case 3: return go(std::integral_constant<int, 320>{}, std::integral_constant<int, 320>{},
+                        std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{},
+                        std::integral_constant<int, 8>{}, std::integral_constant<bool, false>{},
+                        std::integral_constant<bool, true>{});
+      default: break;
+    }
+  }
   GOUTWT_CASE(320, 320, 1, 1, 3, false, false)   // SMEM 179,784  - Mol-1, NBLK 3, padded CP 384, streamed ring
   // 448 and 512 are NBLK = 4: 256 accumulator floats a thread before ln8, act8 or addressing, over
   // the register file on its own. Not a missing case - a different kernel. See the static_assert
