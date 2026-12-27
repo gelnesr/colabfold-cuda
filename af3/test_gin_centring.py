@@ -103,6 +103,116 @@ def per_block(x, gamma, beta, W, cp, L, skip_zero_range=False, pad_divide=False)
     return finite(r * acc + (beta @ W))
 
 
+def e4m3(x):
+    """OCP e4m3fn: 1-4-3, bias 7, max finite 448, subnormals to 2^-9, round-to-nearest-even,
+    saturating. The format both the shipped and the fused A operand are packed to."""
+    x = np.asarray(x, dtype=np.float64)
+    s = np.sign(x)
+    a = np.abs(x)
+    out = np.zeros_like(a)
+    m = a > 0
+    e = np.zeros_like(a)
+    e[m] = np.floor(np.log2(a[m]))
+    e = np.maximum(e, -6.0)                       # subnormals pin the exponent at 2^-6
+    q = np.round(a / np.exp2(e - 3.0)) * np.exp2(e - 3.0)
+    # a mantissa rounding up past 1.111 lands on the next exponent; settle it once
+    e2 = np.maximum(np.where(q > 0, np.floor(np.log2(np.maximum(q, 1e-300))), e), -6.0)
+    q = np.round(a / np.exp2(e2 - 3.0)) * np.exp2(e2 - 3.0)
+    out[m] = np.minimum(q, 448.0)[m]
+    return s * out
+
+
+def test_e4m3_emulator():
+    """The quantizer the next test leans on, against hand-checked values."""
+    cases = [(1.0, 1.0), (448.0, 448.0), (500.0, 448.0), (-500.0, -448.0),
+             (2.0 ** -9, 2.0 ** -9), (1.0 + 1 / 1024, 1.0), (1.125, 1.125), (0.0, 0.0)]
+    ok = all(abs(float(e4m3(v)) - w) < 1e-12 for v, w in cases)
+    return check("e4m3 emulator matches hand-checked values", ok, "incl. saturation and sub-ulp")
+
+
+def test_fused_quantization_is_no_worse():
+    """The fused A operand must not cost accuracy against the shipped one.
+
+    The shipped column projection packs the fully normalized value -- mean 0, unit variance, gamma
+    and beta applied -- times 16, which lands it squarely in e4m3's good range. WARP's per-block
+    form factors r OUT of the MMA, so the fused operand is the bare (x - m_b), whose scale is
+    whatever the residual's happens to be and is not known until the row is finished.
+
+    The fix is a per-row, per-block scale that is a POWER OF TWO, and it is worth being precise
+    about why, because the obvious reason is wrong: it is NOT for precision. e4m3 is a floating
+    point format with a 4-bit exponent, so a power-of-two rescale is exactly free and changes no
+    result at all -- measured, not assumed: with ordinary row magnitudes the scaled and unscaled
+    arms below agree to every digit printed.
+
+    What it buys is RANGE. e4m3 saturates at 448 and flushes below 2^-9, so a fixed scale costs
+    everything on a row whose residual is far from unit size. The unscaled arm uses the shipped
+    kernel's constant 1/16, which is right for a normalized value and wrong for a bare residual,
+    and the row magnitudes below span 2^-20 to 2^20 to make the point land. Within the normal
+    range the scale is free; outside it, it is the difference between an answer and a zero.
+    """
+    rng = np.random.default_rng(7)
+    rows = []
+    worst_ratio = 0.0
+    no_scale_ratio = np.inf
+    for C, cp in [(256, 256), (320, 384), (384, 384), (448, 512), (512, 512)]:
+        acc_ship, acc_fuse, acc_flat = [], [], []
+        for _ in range(5):
+            mag = np.exp2(rng.uniform(-20, 20, (64, 1)))   # rows spanning 2^-20 .. 2^20
+            x = rng.normal(0, 1, (64, C)) * mag
+            g = rng.normal(1, 0.2, C)
+            b = rng.normal(0, 0.2, C)
+            W = e4m3(rng.normal(0, 0.05, (C, 512)) * 8) / 8      # the weights are e4m3 too
+            bl = blocks(C, cp)
+            m = x.mean(1, keepdims=True)
+            v = (x * x).mean(1, keepdims=True) - m * m
+            r = 1.0 / np.sqrt(np.maximum(v, 0) + EPS)
+            ref = finite(((x - m) * r * g) @ W + b @ W)
+
+            ship = finite((e4m3(((x - m) * r * g + b) * 16.0) / 16.0) @ W)
+
+            T = g[:, None] * W
+            G = T.sum(0)
+            Bv = b @ W
+
+            def fused(power_of_two_scale):
+                acc = np.zeros_like(ref)
+                mb = {}
+                for bi, (s0, n) in enumerate(bl):
+                    xb = x[:, s0:s0 + n]
+                    mb[bi] = xb.mean(1)
+                    d = xb - mb[bi][:, None]
+                    if power_of_two_scale:
+                        mx = np.abs(d).max(1, keepdims=True)
+                        mx[mx == 0] = 1.0
+                        sc = np.exp2(np.ceil(np.log2(mx / 448.0)))
+                    else:
+                        sc = np.full((d.shape[0], 1), 1.0 / 16.0)   # the shipped constant, misapplied
+                    acc += (e4m3(d / sc) * sc) @ T[s0:s0 + n]
+                for bi, (s0, n) in enumerate(bl):
+                    if bi == 0:
+                        continue
+                    H = T[s0:s0 + n].sum(0) - (n / C) * G
+                    acc += (mb[bi] - mb[0])[:, None] * H
+                return finite(r * acc + Bv)
+
+            # per-row relative error: a single global max would be owned by the largest row
+            den = np.abs(ref).max(1, keepdims=True)
+            rel = lambda y: float((np.abs(y - ref) / den).max())
+            acc_ship.append(rel(ship))
+            acc_fuse.append(rel(fused(True)))
+            acc_flat.append(rel(fused(False)))
+        s_, f_, n_ = np.mean(acc_ship), np.mean(acc_fuse), np.mean(acc_flat)
+        rows.append((C, s_, f_, n_))
+        worst_ratio = max(worst_ratio, f_ / s_)
+        no_scale_ratio = min(no_scale_ratio, n_ / s_)
+
+    for C, s_, f_, n_ in rows:
+        print(f"        C={C:<5} shipped {s_:.3e}   fused {f_:.3e}   fixed 1/16 scale {n_:.3e}")
+    return check("the fused e4m3 operand is no worse than the shipped one",
+                 worst_ratio < 1.25 and no_scale_ratio > 10.0,
+                 f"worst fused/shipped {worst_ratio:.2f}x, fixed scale at least {no_scale_ratio:.0f}x worse")
+
+
 def check(name, ok, detail=""):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}{('  ' + detail) if detail else ''}")
     return ok
@@ -231,6 +341,8 @@ if __name__ == "__main__":
         test_zero_range_block_must_not_be_skipped(),
         test_padded_tail_uses_live_width(),
         test_e4m3_source_is_the_stored_bf16(),
+        test_e4m3_emulator(),
+        test_fused_quantization_is_no_worse(),
     ]
     n = sum(results)
     print(f"\n{n}/{len(results)} passed")
