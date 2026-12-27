@@ -213,6 +213,63 @@ def test_fused_quantization_is_no_worse():
                  f"worst fused/shipped {worst_ratio:.2f}x, fixed scale at least {no_scale_ratio:.0f}x worse")
 
 
+def test_scale_must_be_per_block():
+    """A single per-row scale is not safe, and a zero-range first block is why.
+
+    This chooses the kernel's structure, so it is worth stating what is at stake. With ONE scale
+    for the whole row, all NBLK column blocks are packed at the same factor and the gin phase is a
+    single straight wgmma chain -- NBLK chunk128s8 calls into one accumulator, one scale applied in
+    the epilogue, no drains. With a PER-BLOCK scale the accumulator has to be drained and rescaled
+    between blocks.
+
+    The single scale would have to come from block 0, the only block whose spread is known when
+    block 0 is packed. KITE's zero-range case (issue 8 #8123937609) is exactly the configuration
+    that breaks: if block 0 is constant its spread is zero, its power-of-two scale underflows, and
+    every later block saturates.
+
+    The drains cost (NBLK-1) * 64 extra f32 operations a thread an output block against roughly
+    8,192 MACs -- about 1.5% -- which is not worth an answer that collapses on a flat block.
+    """
+    rng = np.random.default_rng(31)
+    C, cp = 384, 384
+    bl = blocks(C, cp)
+    x = rng.normal(0, 1, (64, C)) * 4.0
+    x[:, 0:128] = 7.5                      # block 0 has zero range
+    g = rng.normal(1, 0.2, C)
+    b = rng.normal(0, 0.2, C)
+    W = e4m3(rng.normal(0, 0.05, (C, 512)) * 8) / 8
+    m = x.mean(1, keepdims=True)
+    v = (x * x).mean(1, keepdims=True) - m * m
+    r = 1.0 / np.sqrt(np.maximum(v, 0) + EPS)
+    ref = finite(((x - m) * r * g) @ W + b @ W)
+    T = g[:, None] * W
+    G = T.sum(0)
+    mb, d = {}, {}
+    for bi, (s0, n) in enumerate(bl):
+        mb[bi] = x[:, s0:s0 + n].mean(1)
+        d[bi] = x[:, s0:s0 + n] - mb[bi][:, None]
+    corr = sum((mb[bi] - mb[0])[:, None] * (T[s0:s0 + n].sum(0) - (n / C) * G)
+               for bi, (s0, n) in enumerate(bl) if bi)
+    p2 = lambda a: np.exp2(np.ceil(np.log2(np.maximum(a, 1e-300) / 448.0)))
+
+    acc_pb = np.zeros_like(ref)
+    for bi, (s0, n) in enumerate(bl):
+        sc = p2(np.abs(d[bi]).max(1, keepdims=True))
+        sc[sc == 0] = 1.0
+        acc_pb += (e4m3(d[bi] / sc) * sc) @ T[s0:s0 + n]
+
+    sc0 = p2(np.abs(d[0]).max(1, keepdims=True))     # underflows: block 0 is flat
+    acc_one = np.zeros_like(ref)
+    for bi, (s0, n) in enumerate(bl):
+        acc_one += (e4m3(d[bi] / sc0) * sc0) @ T[s0:s0 + n]
+
+    den = np.abs(ref).max(1, keepdims=True)
+    e_pb = float((np.abs(finite(r * (acc_pb + corr) + b @ W) - ref) / den).max())
+    e_one = float((np.abs(finite(r * (acc_one + corr) + b @ W) - ref) / den).max())
+    return check("the e4m3 scale is per block, not one per row", e_pb < 0.1 and e_one > 0.5,
+                 f"per-block {e_pb:.3e}, single scale from a flat block 0 {e_one:.3e}")
+
+
 def check(name, ok, detail=""):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}{('  ' + detail) if detail else ''}")
     return ok
@@ -343,6 +400,7 @@ if __name__ == "__main__":
         test_e4m3_source_is_the_stored_bf16(),
         test_e4m3_emulator(),
         test_fused_quantization_is_no_worse(),
+        test_scale_must_be_per_block(),
     ]
     n = sum(results)
     print(f"\n{n}/{len(results)} passed")
