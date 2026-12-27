@@ -40,7 +40,13 @@ static inline TransW8 packTransE8Cached(const half* W1, const half* W2, int C, i
   TransW8& m = made[W1];
   // kMajor is already width-generic and cached by the same weight pointer upstream; the pack wants
   // k-major input, so take it here rather than asking every caller to remember.
-  if (!m.w1) m = packTransE8(ptc::kMajor(W1, C, 2 * I), ptc::kMajor(W2, I, C), C, I, st);
+  // BOTH pointers: w1 alone as the readiness test would cache a pack whose W2 allocation
+  // failed, and hold that null for the life of the process (KITE, issue 8 #8120917827).
+  if (!m.w1 || !m.w2) {
+    if (m.w1) cudaFree(m.w1);
+    if (m.w2) cudaFree(m.w2);
+    m = packTransE8(ptc::kMajor(W1, C, 2 * I), ptc::kMajor(W2, I, C), C, I, st);
+  }
   return m;
 }
 

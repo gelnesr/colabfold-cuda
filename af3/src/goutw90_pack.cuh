@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdio>
 // The transition's e4m3 weight pack, width-generic.
 //
 // gout90.cuh's E8 block does this already and is written in terms of C and tr90::I - but both are
@@ -55,28 +56,45 @@ struct TransW8 {
 
 // W1k: [2I][C] f16 k-major.  W2k: [C][I] f16 k-major.  Both device pointers.
 static inline TransW8 packTransE8(const half* W1k, const half* W2k, int C, int I, cudaStream_t st) {
+  // Every CUDA call here is checked. It used to check none, and a failed allocation left w1 or w2
+  // null while packE8Kw wrote through it - which surfaces as corruption in a LATER kernel, not
+  // here (KITE, issue 8 #8120917827). On any failure this returns an empty pack and the caller
+  // runs the transition unfused, which is correct, merely slower.
   TransW8 m;
   m.cp = (C + 127) & ~127;
   const int n1 = 2 * I;
   int* mx = nullptr;
-  cudaMalloc(&mx, 4);
-  auto scaleOf = [&](const half* w, size_t cnt) {
-    cudaMemsetAsync(mx, 0, 4, st);
+  auto give_up = [&](const char* what) {
+    if (m.w1) cudaFree(m.w1);
+    if (m.w2) cudaFree(m.w2);
+    if (mx) cudaFree(mx);
+    fprintf(stderr, "goutw90: transition weight pack failed (%s); running it unfused\n", what);
+    return TransW8{};
+  };
+  if (cudaMalloc(&mx, 4) != cudaSuccess) { mx = nullptr; return give_up("scratch alloc"); }
+  const char* why = nullptr;
+  auto scaleOf = [&](const half* w, size_t cnt) -> float {
+    if (why) return 1.f;
+    if (cudaMemsetAsync(mx, 0, 4, st) != cudaSuccess) { why = "absmax memset"; return 1.f; }
     absMaxBitsKw<<<(unsigned)((cnt + 255) / 256), 256, 0, st>>>(w, cnt, mx);
+    if (cudaGetLastError() != cudaSuccess) { why = "absmax launch"; return 1.f; }
     int bits = 0;
-    cudaMemcpyAsync(&bits, mx, 4, cudaMemcpyDeviceToHost, st);
-    cudaStreamSynchronize(st);
+    if (cudaMemcpyAsync(&bits, mx, 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) { why = "absmax copy"; return 1.f; }
+    if (cudaStreamSynchronize(st) != cudaSuccess) { why = "absmax sync"; return 1.f; }
     float v;
     std::memcpy(&v, &bits, 4);
     return v > 0.f ? exp2f(floorf(log2f(448.f / v))) : 1.f;   // a power of two: it divides back out exactly
   };
   m.s1 = scaleOf(W1k, (size_t)n1 * C);
   m.s2 = scaleOf(W2k, (size_t)C * I);
-  cudaMalloc(&m.w1, (size_t)n1 * m.cp);
-  cudaMalloc(&m.w2, (size_t)C * I);
+  if (why) return give_up(why);
+  if (cudaMalloc(&m.w1, (size_t)n1 * m.cp) != cudaSuccess) { m.w1 = nullptr; return give_up("W1 alloc"); }
+  if (cudaMalloc(&m.w2, (size_t)C * I) != cudaSuccess)     { m.w2 = nullptr; return give_up("W2 alloc"); }
   packE8Kw<<<(unsigned)(((size_t)n1 * m.cp + 255) / 256), 256, 0, st>>>(W1k, m.w1, m.s1, n1, C, C, 0, m.cp);
+  if (cudaGetLastError() != cudaSuccess) return give_up("W1 pack launch");
   packE8Kw<<<(unsigned)(((size_t)C * I + 255) / 256), 256, 0, st>>>(W2k, m.w2, m.s2, C, I, I, 0, I);
-  cudaStreamSynchronize(st);
+  if (cudaGetLastError() != cudaSuccess) return give_up("W2 pack launch");
+  if (cudaStreamSynchronize(st) != cudaSuccess) return give_up("pack sync");
   cudaFree(mx);
   return m;
 }

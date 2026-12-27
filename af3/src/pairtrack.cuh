@@ -4151,18 +4151,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
               const auto& ft = goutw90::FUSE_TRANS;
               const goutw90::TransW8 pk = goutw90::packTransE8Cached(ft.W1, ft.W2, C, ft.iDim, STREAM);
               const goutw90::TransScales sc = goutw90::transScales(pk);
-              // W1's k axis is PADDED to pk.cp so the 128-wide TMA boxes tile it at every width;
-              // W2's k axis is iDim, already a multiple of 128, so it needs none.
-              tp.mw1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.w1, { (uint64_t)pk.cp, (uint64_t)2 * ft.iDim, 1 },
-                                  { (uint64_t)pk.cp, (uint64_t)2 * ft.iDim * pk.cp }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-              tp.mw2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.w2, { (uint64_t)ft.iDim, (uint64_t)C, 1 },
-                                  { (uint64_t)ft.iDim, (uint64_t)C * ft.iDim }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-              tp.gmT = ft.gmT; tp.btT = ft.btT; tp.b1 = ft.b1; tp.b2 = ft.b2;
-              tp.iDim = ft.iDim; tp.eps = 1e-5f;
-              tp.lnSc = sc.lnSc; tp.hg = sc.hg; tp.uInv = sc.uInv; tp.io = sc.io;
-              if (goutw90::tu_launchGoutwTransE8(tp, C, Wd, gsms, STREAM)) {
-                goutw90::FUSE_TRANS.doneRows += prs;
-                continue;
+              // A tensor map over a null pointer is how a failed pack becomes corruption in a
+              // later kernel. doneRows stays 0 here, and the completeness check below only fires
+              // when it is non-zero, so the standalone transition runs and the fold is correct.
+              if (pk.w1 && pk.w2) {
+                // W1's k axis is PADDED to pk.cp so the 128-wide TMA boxes tile it at every width;
+                // W2's k axis is iDim, already a multiple of 128, so it needs none.
+                tp.mw1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.w1, { (uint64_t)pk.cp, (uint64_t)2 * ft.iDim, 1 },
+                                    { (uint64_t)pk.cp, (uint64_t)2 * ft.iDim * pk.cp }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                tp.mw2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.w2, { (uint64_t)ft.iDim, (uint64_t)C, 1 },
+                                    { (uint64_t)ft.iDim, (uint64_t)C * ft.iDim }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                tp.gmT = ft.gmT; tp.btT = ft.btT; tp.b1 = ft.b1; tp.b2 = ft.b2;
+                tp.iDim = ft.iDim; tp.eps = 1e-5f;
+                tp.lnSc = sc.lnSc; tp.hg = sc.hg; tp.uInv = sc.uInv; tp.io = sc.io;
+                if (goutw90::tu_launchGoutwTransE8(tp, C, Wd, gsms, STREAM)) {
+                  goutw90::FUSE_TRANS.doneRows += prs;
+                  continue;
+                }
               }
             }
             if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;
