@@ -84,7 +84,7 @@ __device__ __forceinline__ void bulkCopy(void* dst, const void* src, uint32_t by
 template <int C, int WD, int RG, int STG, bool WRES, int WBUF, int KSP, int NSLOT, bool GRA>
 using PL = LayWG<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, WRES, WBUF, KSP, GRA, false>;
 
-template <int C, int WD, int RG, int STG, bool WRES, int WBUF, int KSP, int NSLOT, bool GRA>
+template <int C, int WD, int RG, int STG, bool WRES, int WBUF, int KSP, int NSLOT, bool GRA, bool SETREG = true>
 __global__ void __launch_bounds__(PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA>::NTHR, 1)
     ginRingProbeK(const uint8_t* __restrict__ src, uint32_t* __restrict__ out,
                   volatile unsigned* __restrict__ prog, int nRow, int nTile) {
@@ -115,11 +115,11 @@ __global__ void __launch_bounds__(PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA
   // and anything that waits for RG*128 + 128 threads would never be satisfied. That is the whole
   // hazard this probe exists to pin down.
   if (wg == RG) {
-    // Guarded: setmaxnreg needs sm_90a, and it is a register HINT - the ring's correctness does
-    // not depend on it, so the probe still tests the protocol on a plain sm_90 build rather than
-    // failing to assemble. (The fused kernel does depend on it; that is its build's problem.)
+    // Guarded twice over: setmaxnreg needs sm_90a, and SETREG=false makes it a control arm. The
+    // ring's correctness does not depend on the register hint, so turning it off isolates
+    // "the protocol is wrong" from "the CTA cannot afford this register split".
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
+    if constexpr (SETREG) asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
 #endif
     if (lane == 0) {
       long long gt = 0;
@@ -140,16 +140,25 @@ __global__ void __launch_bounds__(PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA
     }
     return;
   }
+  // Consumers reached the fork. The bitmask says which, so a warpgroup that never gets past the
+  // register request is distinguishable from one the protocol stranded.
+  if (lane == 0) atomicOr((unsigned*)prog + 2, 1u << wg);
+  __threadfence_system();
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   // A literal per case: setmaxnreg takes an immediate. The value is L::MAXNREG, derived from RG,
   // never a constant - see the note on MAXNREG in goutw90_gin.cuh.
-  if      constexpr (L::MAXNREG >= 256) asm volatile("setmaxnreg.inc.sync.aligned.u32 256;\n" ::: "memory");
-  else if constexpr (L::MAXNREG == 240) asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
-  else if constexpr (L::MAXNREG == 160) asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
-  else if constexpr (L::MAXNREG == 120) asm volatile("setmaxnreg.inc.sync.aligned.u32 120;\n" ::: "memory");
-  else if constexpr (L::MAXNREG == 96)  asm volatile("setmaxnreg.inc.sync.aligned.u32 96;\n" ::: "memory");
-  else static_assert(L::MAXNREG != L::MAXNREG, "test_ginring: no setmaxnreg literal for this RG");
+  if constexpr (SETREG) {
+    if      constexpr (L::MAXNREG >= 256) asm volatile("setmaxnreg.inc.sync.aligned.u32 256;\n" ::: "memory");
+    else if constexpr (L::MAXNREG == 240) asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
+    else if constexpr (L::MAXNREG == 160) asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+    else if constexpr (L::MAXNREG == 120) asm volatile("setmaxnreg.inc.sync.aligned.u32 120;\n" ::: "memory");
+    else if constexpr (L::MAXNREG == 96)  asm volatile("setmaxnreg.inc.sync.aligned.u32 96;\n" ::: "memory");
+    else static_assert(L::MAXNREG != L::MAXNREG, "test_ginring: no setmaxnreg literal for this RG");
+  }
 #endif
+  // ... and which of them got the registers.
+  if (lane == 0) atomicOr((unsigned*)prog + 3, 1u << wg);
+  __threadfence_system();
 
   // ---- consumers ----------------------------------------------------------------------------
   uint32_t acc = 0;
@@ -193,7 +202,7 @@ __global__ void __launch_bounds__(PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA
 
 static int g_pass = 0, g_fail = 0;
 
-template <int C, int WD, int RG, int STG, bool WRES, int WBUF, int KSP, int NSLOT, bool GRA>
+template <int C, int WD, int RG, int STG, bool WRES, int WBUF, int KSP, int NSLOT, bool GRA, bool SETREG = true>
 void runCase(const uint8_t* dSrc, const std::vector<uint8_t>& hSrc, int nRow, int nTile) {
   using L = PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA>;
   const char* tag = GRA ? "alias" : "plain";
@@ -214,7 +223,7 @@ void runCase(const uint8_t* dSrc, const std::vector<uint8_t>& hSrc, int nRow, in
   for (int i = 0; i < 64; ++i) hProg[i] = 0u;
   cudaHostGetDevicePointer(&dProg, hProg, 0);
   printf("ring C=%-4d WD=%-4d RG=%d STG=%d NSLOT=%d %s  SMEM=%-7d reg=%d  running...\n", C, WD, RG, STG,
-         NSLOT, tag, L::SMEM, L::MAXNREG);
+         NSLOT, tag, L::SMEM, SETREG ? L::MAXNREG : 0);
   fflush(stdout);
   static const char* kProd[] = {"not started", "wait rBar", "wait empty", "filling", "done"};
   static const char* kCons[] = {"not started", "wait full", "reading", "row rendezvous"};
@@ -228,11 +237,13 @@ void runCase(const uint8_t* dSrc, const std::vector<uint8_t>& hSrc, int nRow, in
       printf("  HANG   consumer wg=%d: %s at gt=%u (slot %u, phase %u)\n", w,
              kCons[hProg[5 + 2 * w] < 4 ? hProg[5 + 2 * w] : 0], hProg[4 + 2 * w],
              hProg[4 + 2 * w] % NSLOT, (hProg[4 + 2 * w] / NSLOT) & 1);
+    printf("  HANG   reached the register fork: 0x%x   got registers: 0x%x   (all = 0x%x)\n",
+           hProg[2], hProg[3], (1u << RG) - 1u);
     printf("  (nRow=%d nTile=%d NSLOT=%d: the producer fills %d tiles a row)\n", nRow, nTile, NSLOT, nTile);
     fflush(stdout);
     _exit(2);
   });
-  auto k = ginRingProbeK<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA>;
+  auto k = ginRingProbeK<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA, SETREG>;
   cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
   k<<<1, L::NTHR, L::SMEM>>>(dSrc, dOut, dProg, nRow, nTile);
   cudaError_t le = cudaGetLastError();
@@ -305,6 +316,9 @@ int main() {
   printf("-- the shipped shapes, ring aliased into the dead pair tiles, GNSLOT = free depth --\n");
   runCase<128, 128, 3, 2, true,  0, 1, 6, true>(dSrc, hSrc, nRow, nTile);
   runCase<256, 128, 5, 1, true,  0, 1, 5, true>(dSrc, hSrc, nRow, nTile);
+  // Control: the SAME shape with no setmaxnreg at all. If this one passes, the protocol is right
+  // and the register split is what RG=5 cannot afford.
+  runCase<256, 128, 5, 1, true,  0, 1, 5, true, false>(dSrc, hSrc, nRow, nTile);
   runCase<256, 256, 5, 1, true,  0, 1, 5, true>(dSrc, hSrc, nRow, nTile);
   runCase<256, 384, 3, 1, true,  0, 1, 3, true>(dSrc, hSrc, nRow, nTile);
   runCase<256, 512, 2, 1, true,  0, 1, 2, true>(dSrc, hSrc, nRow, nTile);
