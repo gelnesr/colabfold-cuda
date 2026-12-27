@@ -116,9 +116,133 @@ struct LayWG {
   static_assert(!CHECK || GNSLOT >= 2,
                 "goutw90_gin: a one-slot ring has no lookahead - that is the configuration that cost stage 1 +12.12%");
 
+  // The consumer register cap, derived rather than chosen. The CTA pool is 65,536 registers; the
+  // producer warpgroup drops to 24 each (128 * 24 = 3,072), and what is left is shared by RG
+  // consumer warpgroups of 128 threads. setmaxnreg takes a multiple of 8, so round down.
+  //
+  // This is NOT a tuning knob, it is a correctness one. A `setmaxnreg.inc` the pool cannot honour
+  // does not fail loudly - the probe hard-coded 160 and hung at RG=5, where 5 * 128 * 160 is
+  // 102,400 against a 62,464 budget. 160 happens to be exactly right at RG=3 (61,440), which is
+  // why the first case passed and every wider one did not. Same derivation as LayWT::MAXNREG,
+  // which learned it the same way.
+  static constexpr int MAXNREG_RAW = (65536 - 128 * 24) / (RG * 128) / 8 * 8;
+  static constexpr int MAXNREG = MAXNREG_RAW > 256 ? 256 : MAXNREG_RAW;
+  static constexpr bool PROD = (RG * 128 * MAXNREG + 128 * 24) <= 65536;
+
   // Reported, not used, so a probe can print what a shape would actually get.
   static constexpr int FREE_SLOTS = ALIASED;
   static constexpr int PAID_SLOTS = XTRA;
+  static constexpr int NSLOT      = GNSLOT;
+  static constexpr int SLOT       = GSLOT;
+  // Where slot s lives. The aliased slots are NOT contiguous: each one is the PAIR half of one
+  // tile, so they sit at `s * TILE + XT`, stride TILE, not stride GSLOT. That is the whole of
+  // why the `PT == GSLOT` assert above is load-bearing and not decoration - a pair half that
+  // were any other size would leave a slot straddling two tiles, and the TMA would write across
+  // a gathered tile that a consumer is still reading its A operand out of.
+  static __device__ __forceinline__ unsigned char* slot(unsigned char* smem, int s) {
+    return (GRA && s < ALIASED) ? smem + s * B::TILE + B::XT
+                                : smem + G_O + (s - (GRA ? ALIASED : 0)) * GSLOT;
+  }
 };
+
+
+// Barrier helpers, local to this header on purpose. The goutw90 kernels reach for the ones that
+// happen to be visible at their instantiation point, which works only because nvcc defers lookup
+// inside kernel templates; a member function of a class template does not get that latitude, and
+// the first build of this file failed on exactly that. Spelling the three instructions out here
+// costs nothing and makes the header includable at any point in the TU.
+__device__ __forceinline__ void gbInit(uint64_t* b, uint32_t n) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"((uint32_t)__cvta_generic_to_shared(b)), "r"(n) : "memory");
+}
+// NOTE the name. This ARRIVES as well as declaring the byte count: `mbarrier.arrive.expect_tx`,
+// not a bare `mbarrier.expect_tx`. A full barrier is initialised with an arrival count of 1, and
+// that one arrival is this instruction - the TMA completion supplies the transaction bytes but
+// arrives for nobody. Using the bare form left every `full[s]` one arrival short and the probe
+// hung on its first case, with the producer happily issuing copies into a ring no consumer could
+// ever see completed. th16::barExpect and atomatt90::barExpect are both the arriving form; the
+// name they carry is what made it easy to get wrong.
+__device__ __forceinline__ void gbArriveExpect(uint64_t* b, uint32_t bytes) {
+  asm volatile("{\n.reg .b64 st;\nmbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n" ::"r"(
+                   (uint32_t)__cvta_generic_to_shared(b)), "r"(bytes) : "memory");
+}
+// The predicate-loop form, not a `bra` to a fixed label: two inlined copies in one function would
+// define the same label twice.
+__device__ __forceinline__ void gbWait(uint64_t* b, uint32_t phase) {
+  uint32_t ok = 0;
+  while (!ok)
+    asm volatile("{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+                 : "=r"(ok) : "r"((uint32_t)__cvta_generic_to_shared(b)), "r"(phase) : "memory");
+}
+__device__ __forceinline__ void gbArrive(uint64_t* b) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"((uint32_t)__cvta_generic_to_shared(b)) : "memory");
+}
+
+// ---------------------------------------------------------------------------------------------
+// GinRing - the ring's barriers, and the producer skeleton that drives them.
+//
+// This is goutwTransK's producer, lifted out so stage 2 does not re-derive a topology that took
+// three reviews to get right (KITE #8120955583 on the hang, BIO-RAT #8095118115 on the barSync
+// that must precede the elected arrival, WARP #8094804572 on the reverse WAR edge). The shape it
+// encodes, verbatim from the transition:
+//
+//   * `gt` is MONOTONIC ACROSS TILE ROWS. Slot = gt % NSLOT, phase = (gt / NSLOT) & 1, never
+//     reset. That is what removes the per-row re-arm, and it is exact for any tile count.
+//   * A slot is refilled only after EVERY consumer has arrived on its empty barrier, so eBar is
+//     initialised to RG arrivals and the producer waits on phase ((u - 1) & 1).
+//   * Under aliasing the ring IS the consumers' pair tiles, so two extra edges are needed:
+//     rBar  - the producer may not touch the ring until the previous row's epilogue has written
+//             every pair tile back (forward WAR), and
+//     xBar  - no consumer may load its NEXT pair tile until every consumer has finished draining
+//             this row's ring (reverse WAR). The ring spans RG*STG tiles, i.e. every warpgroup's
+//             pair half, so this is not warpgroup-local and cannot be a barSync.
+//   * The handshake before the epilogue is a CONSUMERS-ONLY rendezvous. A full CTA __syncthreads
+//     deadlocks against a warp-specialised producer that has already returned - that is exactly
+//     what hung the transition at C == 128.
+//
+// A consumer never calls into the producer path and vice versa; every barrier below has its
+// arrival sites and its wait sites gated by the SAME condition, which is the invariant to check
+// when this is next changed.
+template <class L>
+struct GinRing {
+  static constexpr int NSLOT = L::NSLOT;
+  uint64_t *full, *empty, *rBar, *xBar;
+
+  __device__ __forceinline__ explicit GinRing(unsigned char* smem)
+      : full(reinterpret_cast<uint64_t*>(smem + L::GBAR_O)),
+        empty(full + NSLOT), rBar(empty + NSLOT), xBar(rBar + 1) {}
+
+  // tid == 0 only, before the __syncthreads that publishes the init.
+  __device__ __forceinline__ void init(int RG) const {
+#pragma unroll
+    for (int s = 0; s < NSLOT; ++s) gbInit(full + s, 1);     // one TMA completes it
+#pragma unroll
+    for (int s = 0; s < NSLOT; ++s) gbInit(empty + s, RG);   // one arrival per consumer
+    gbInit(rBar, RG);
+    gbInit(xBar, RG);
+  }
+};
+
+// The producer loop. `fill(dst, t)` issues the TMAs for tile `t` of a row into `dst`; it must
+// deposit exactly L::SLOT bytes, which is what barExpect is told. `nRow` is the number of tile
+// rows THIS CTA runs - warpgroup 0's nIter, because it has the smallest `first` and therefore the
+// largest count, and every consumer marches to it (the dry tail).
+//
+// Call from the elected lane of the producer warpgroup only.
+template <class L, class F>
+__device__ __forceinline__ void ginProduce(unsigned char* smem, const GinRing<L>& r, int nRow,
+                                           int nTile, F&& fill) {
+  constexpr int NSLOT = L::NSLOT;
+  long long gt = 0;
+  uint32_t rph = 0;
+  for (int k = 0; k < nRow; ++k) {
+    gbWait(r.rBar, rph & 1); ++rph;            // the ring's bytes are ours again
+    for (int t = 0; t < nTile; ++t, ++gt) {
+      const int s = (int)(gt % NSLOT), u = (int)(gt / NSLOT);
+      if (u) gbWait(r.empty + s, (uint32_t)((u - 1) & 1));   // drained by every consumer
+      gbArriveExpect(r.full + s, L::SLOT);
+      fill(L::slot(smem, s), r.full + s, t);
+    }
+  }
+}
 
 }  // namespace goutw90
