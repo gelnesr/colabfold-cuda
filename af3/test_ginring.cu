@@ -152,7 +152,9 @@ __global__ void __launch_bounds__(PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA
     else if constexpr (L::MAXNREG == 240) asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
     else if constexpr (L::MAXNREG == 160) asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
     else if constexpr (L::MAXNREG == 120) asm volatile("setmaxnreg.inc.sync.aligned.u32 120;\n" ::: "memory");
+    else if constexpr (L::MAXNREG == 112) asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory");
     else if constexpr (L::MAXNREG == 96)  asm volatile("setmaxnreg.inc.sync.aligned.u32 96;\n" ::: "memory");
+    else if constexpr (L::MAXNREG == 88)  asm volatile("setmaxnreg.inc.sync.aligned.u32 88;\n" ::: "memory");
     else static_assert(L::MAXNREG != L::MAXNREG, "test_ginring: no setmaxnreg literal for this RG");
   }
 #endif

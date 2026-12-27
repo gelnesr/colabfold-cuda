@@ -116,18 +116,39 @@ struct LayWG {
   static_assert(!CHECK || GNSLOT >= 2,
                 "goutw90_gin: a one-slot ring has no lookahead - that is the configuration that cost stage 1 +12.12%");
 
-  // The consumer register cap, derived rather than chosen. The CTA pool is 65,536 registers; the
-  // producer warpgroup drops to 24 each (128 * 24 = 3,072), and what is left is shared by RG
-  // consumer warpgroups of 128 threads. setmaxnreg takes a multiple of 8, so round down.
+  // The consumer register cap, derived rather than chosen - and derived from the CTA's OWN
+  // register allocation, not from the SM's 65,536.
   //
-  // This is NOT a tuning knob, it is a correctness one. A `setmaxnreg.inc` the pool cannot honour
-  // does not fail loudly - the probe hard-coded 160 and hung at RG=5, where 5 * 128 * 160 is
-  // 102,400 against a 62,464 budget. 160 happens to be exactly right at RG=3 (61,440), which is
-  // why the first case passed and every wider one did not. Same derivation as LayWT::MAXNREG,
-  // which learned it the same way.
-  static constexpr int MAXNREG_RAW = (65536 - 128 * 24) / (RG * 128) / 8 * 8;
+  // setmaxnreg REDISTRIBUTES registers inside the block's allocation; it does not draw on the
+  // SM's spare. Under __launch_bounds__(NTHR, 1) ptxas gives every thread
+  // A = (65536 / NTHR) rounded down to a multiple of 8, so the pool to divide up is NTHR * A,
+  // which is strictly less than 65,536 whenever NTHR does not divide it evenly:
+  //
+  //    RG  NTHR    A   CTA pool    65536-based cap   true cap
+  //     1   256  256     65,536          256            256
+  //     2   384  168     64,512          240            240
+  //     3   512  128     65,536          160            160
+  //     4   640   96     61,440          120            112   <- over by one warpgroup
+  //     5   768   80     61,440           96             88   <- over by one warpgroup
+  //
+  // Measured, not reasoned: at RG=5 with the 65,536-based cap of 96, the probe reported
+  // `reached the register fork: 0x1f, got registers: 0x15` - all five consumers asked, exactly
+  // THREE were served, and the other two parked inside setmaxnreg.inc forever. Three is what the
+  // pool predicts: 61,440 - 5*128*80 - 128*24 = 7,168 free, and each warpgroup's 80 -> 96 step
+  // costs 128*16 = 2,048, so 7,168 / 2,048 = 3. A request the pool cannot serve does not fail,
+  // it blocks, and the CTA hangs with no wrong number anywhere.
+  //
+  // LayWT::MAXNREG has the 65,536 form. It has never been wrong in practice only because the
+  // transition kernel ships at RG=1, where the two agree; stage 2 wants RG=4 and RG=5, where
+  // they do not.
+  static constexpr int NTHR_ALL = (RG + 1) * 128;             // consumers + the TMA producer
+  static constexpr int ALLOC    = (65536 / NTHR_ALL) / 8 * 8; // ptxas's per-thread allocation
+  static constexpr int POOL     = NTHR_ALL * ALLOC;           // what setmaxnreg has to divide up
+  static constexpr int MAXNREG_RAW = (POOL - 128 * 24) / (RG * 128) / 8 * 8;
   static constexpr int MAXNREG = MAXNREG_RAW > 256 ? 256 : MAXNREG_RAW;
-  static constexpr bool PROD = (RG * 128 * MAXNREG + 128 * 24) <= 65536;
+  static constexpr bool PROD = (RG * 128 * MAXNREG + 128 * 24) <= POOL;
+  static_assert(!CHECK || MAXNREG >= ALLOC,
+                "goutw90_gin: setmaxnreg.inc below the launch allocation is not an increase");
 
   // Reported, not used, so a probe can print what a shape would actually get.
   static constexpr int FREE_SLOTS = ALIASED;
