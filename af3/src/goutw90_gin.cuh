@@ -162,7 +162,18 @@ struct LayWG {
   // So the centring reads sP after the store, costing an extra smem read of 16,384 B a block, and
   // the fusion stays bit-comparable against the unfused arm.
 
-  static constexpr int HB_PER = ((NBLK - 1) * 128 + 128) * 4;   // (NBLK-1) H blocks + one B block
+  // H and B are per-LAYER constants - they depend on the weights, gamma and beta and on nothing
+  // in the data - so they are precomputed once and streamed a block at a time with the weight
+  // slot they belong to, rather than held resident for all 4C output columns.
+  //
+  //    colsum_b[j] = sum_{c in b} gamma_c W[c][j]        NBLK blocks of 128
+  //    G[j]        = sum_b colsum_b[j]
+  //    H_b[j]      = colsum_b[j] - (n_b/C) G[j]          sum_b H_b == 0
+  //    B[j]        = sum_c beta_c W[c][j]                one block of 128
+  //
+  // NBLK + 1, not NBLK: the bias block is a separate reduction over all C, not one of the
+  // per-block column sums.
+  static constexpr int HB_PER = (NBLK + 1) * 128 * 4;
   static constexpr int HB     = GNSLOT * HB_PER;
   static constexpr int MEANS  = RG * ROWS * NBLK * 4;           // per-row, per-block mean m_b
 

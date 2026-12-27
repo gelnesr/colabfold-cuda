@@ -337,7 +337,7 @@ int main() {
   runCase<256, 256, 4, 1, false, 1, 1, 4>(dSrc, hSrc, nRow, nTile);
   runCase<256, 384, 3, 1, false, 1, 1, 4>(dSrc, hSrc, nRow, nTile);
   runCase<256, 512, 2, 1, false, 1, 1, 4>(dSrc, hSrc, nRow, nTile);
-  runCase<320, 320, 3, 1, false, 3, 3, 3>(dSrc, hSrc, nRow, nTile);
+  runCase<320, 320, 3, 1, false, 3, 3, 2>(dSrc, hSrc, nRow, nTile);
   runCase<384, 384, 2, 1, false, 1, 1, 4>(dSrc, hSrc, nRow, nTile);
   runCase<512, 512, 2, 1, false, 4, 4, 4>(dSrc, hSrc, nRow, nTile);
 
@@ -350,9 +350,9 @@ int main() {
   // 320 RG=3 has 1,216 bytes of margin, the least of any shape, so it is the one that catches an
   // off-by-one in the pool arithmetic.
   printf("-- the tight shape, and short rows --\n");
-  runCase<320, 320, 3, 1, false, 3, 3, 3>(dSrc, hSrc, 1, 23);
-  runCase<320, 320, 3, 1, false, 3, 3, 3>(dSrc, hSrc, 3, 1);
-  runCase<320, 320, 3, 1, false, 3, 3, 3>(dSrc, hSrc, 3, 2);
+  runCase<320, 320, 3, 1, false, 3, 3, 2>(dSrc, hSrc, 1, 23);
+  runCase<320, 320, 3, 1, false, 3, 3, 2>(dSrc, hSrc, 3, 1);
+  runCase<320, 320, 3, 1, false, 3, 3, 2>(dSrc, hSrc, 3, 2);
   runCase<512, 512, 2, 1, false, 4, 4, 4>(dSrc, hSrc, 3, 2);
   runCase<128, 128, 3, 2, true , 0, 1, 4>(dSrc, hSrc, 7, 1);
 
