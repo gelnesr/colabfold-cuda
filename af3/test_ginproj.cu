@@ -80,42 +80,42 @@ __device__ __forceinline__ void wgw0() { asm volatile("wgmma.wait_group.sync.ali
 // One m64n128k32 e4m3 step. Two wrappers rather than one with a template scale-D, because the
 // operand has to be an asm LITERAL: `#SCD` on a template parameter stringifies the name, not the
 // value, and assembles a kernel that silently never accumulates.
-#define MMA64_BODY(SCDLIT)                                                                        \
-  asm volatile(                                                                                   \
-    "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %64, %68;\nadd.u32 lb, %66, %69;\n"     \
-    "mov.b64 da, {la, %65};\nmov.b64 db, {lb, %67};\n"                                            \
-    "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "                                      \
-    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"                                     \
-    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"                            \
-    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"                            \
-    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, da, db, " SCDLIT ", 1, 1;\n}\n" \
-    : "=f"(d[0]),"=f"(d[1]),"=f"(d[2]),"=f"(d[3]),"=f"(d[4]),"=f"(d[5]),"=f"(d[6]),"=f"(d[7]),    \
-      "=f"(d[8]),"=f"(d[9]),"=f"(d[10]),"=f"(d[11]),"=f"(d[12]),"=f"(d[13]),"=f"(d[14]),"=f"(d[15]), \
-      "=f"(d[16]),"=f"(d[17]),"=f"(d[18]),"=f"(d[19]),"=f"(d[20]),"=f"(d[21]),"=f"(d[22]),"=f"(d[23]), \
-      "=f"(d[24]),"=f"(d[25]),"=f"(d[26]),"=f"(d[27]),"=f"(d[28]),"=f"(d[29]),"=f"(d[30]),"=f"(d[31]), \
-      "=f"(d[32]),"=f"(d[33]),"=f"(d[34]),"=f"(d[35]),"=f"(d[36]),"=f"(d[37]),"=f"(d[38]),"=f"(d[39]), \
-      "=f"(d[40]),"=f"(d[41]),"=f"(d[42]),"=f"(d[43]),"=f"(d[44]),"=f"(d[45]),"=f"(d[46]),"=f"(d[47]), \
-      "=f"(d[48]),"=f"(d[49]),"=f"(d[50]),"=f"(d[51]),"=f"(d[52]),"=f"(d[53]),"=f"(d[54]),"=f"(d[55]), \
-      "=f"(d[56]),"=f"(d[57]),"=f"(d[58]),"=f"(d[59]),"=f"(d[60]),"=f"(d[61]),"=f"(d[62]),"=f"(d[63]) \
-    : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OA >> 4), "n"(OB >> 4));
-
-template <int OA, int OB>
-__device__ __forceinline__ void mma64z(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
-  MMA64_BODY("0")        // overwrites D: starts this block's chain without clearing 64 registers
-}
-template <int OA, int OB>
-__device__ __forceinline__ void mma64a(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
-  MMA64_BODY("1")        // accumulates into D
+// Transcribed from the shipped ginw90.cuh:189 mma128s8, with its two load-bearing details kept:
+//   - the accumulator operands are "+f", NOT "=f". Read-write is what pins d[0..63] to the same
+//     64 physical registers across the four chained MMAs. With "=f" the compiler sees four
+//     independent definitions of the same dead array and is free to reassign, which silently
+//     breaks the k=128 chain -- that is exactly what the first three runs of this probe measured.
+//   - scale-D is an "n" operand, not text spliced into the instruction, so one wrapper serves
+//     both the overwriting and the accumulating form.
+template <int OA, int OB, int SD>
+__device__ __forceinline__ void mma64(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
+  asm volatile(
+    "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %64, %68;\nadd.u32 lb, %66, %69;\n"
+    "mov.b64 da, {la, %65};\nmov.b64 db, {lb, %67};\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, da, db, %70, 1, 1;\n}\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+      "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63])
+    : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OA >> 4), "n"(OB >> 4), "n"(SD));
 }
 
 // A whole k=128 column block: four k32 steps. The first overwrites D, so acc holds this block's
 // partial alone and the drain below can scale it by sc_b before adding it in.
 __device__ __forceinline__ void chunk128(float (&acc)[64], uint64_t da, uint64_t db) {
   const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
-  mma64z<0,  0>(acc, alo, ahi, blo, bhi);
-  mma64a<32, 32>(acc, alo, ahi, blo, bhi);
-  mma64a<64, 64>(acc, alo, ahi, blo, bhi);
-  mma64a<96, 96>(acc, alo, ahi, blo, bhi);
+  mma64<0,  0,  0>(acc, alo, ahi, blo, bhi);   // scale-D 0: this block's partial starts clean
+  mma64<32, 32, 1>(acc, alo, ahi, blo, bhi);
+  mma64<64, 64, 1>(acc, alo, ahi, blo, bhi);
+  mma64<96, 96, 1>(acc, alo, ahi, blo, bhi);
 }
 #endif
 
@@ -132,14 +132,15 @@ struct Sm {
   static constexpr int SMEM = B_O + 128 * 4;
 };
 
-template <int C, int NBLK, bool BKMAJOR, bool RAW = false>
+template <int C, int NBLK, bool BKMAJOR, bool RAW = false, bool ONES = false>
 __global__ void __launch_bounds__(128, 1)
 ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
          const uint8_t* __restrict__ wsm,       // [NBLK][16384] stored e4m3 W, swizzled by the host
          const float* __restrict__ gam,         // [C] the LayerNorm gain, applied on the A side
          const float* __restrict__ hb,          // [NBLK][128]
          const float* __restrict__ bv,          // [128]
-         float* __restrict__ out) {             // [64][128]
+         float* __restrict__ out,               // [64][128]
+         float* __restrict__ dbg) {             // a handful of diagnostics
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using L = Sm<C, NBLK>;
   (void)0;
@@ -176,7 +177,9 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
   float tot[64];
 #pragma unroll
   for (int i = 0; i < 64; ++i) tot[i] = 0.f;
-  float acc[64];
+  float acc[64];                               // "+f" makes these live-in; define them once
+#pragma unroll
+  for (int i = 0; i < 64; ++i) acc[i] = 0.f;
 
 #pragma unroll 1
   for (int b = 0; b < NBLK; ++b) {
@@ -210,7 +213,7 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
     // Power of two, so dividing by it and multiplying back is EXACT in e4m3 - an exponent shift,
     // not a rounding. A flat block gives mx == 0; its scale is 1 and its packed rows are zeros,
     // and it still contributes through m_b H_b below. That is KITE's case (issue 8 #8123937609).
-    const float sc = RAW ? 1.f : ((mx > 0.f) ? exp2f(ceilf(log2f(mx * (1.f / 448.f)))) : 1.f);
+    const float sc = (RAW || ONES) ? 1.f : ((mx > 0.f) ? exp2f(ceilf(log2f(mx * (1.f / 448.f)))) : 1.f);
     const float isc = 1.f / sc;
 
     if (half == 0) reinterpret_cast<float*>(smem + L::M_O)[b * 64 + row] = mb;
@@ -219,8 +222,12 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
     for (int j = 0; j < 16; ++j) {
       const int c0 = base + 4 * j;
       (void)c0;
-      const float a0 = v[4 * j + 0] * isc, a1 = v[4 * j + 1] * isc;
-      const float a2 = v[4 * j + 2] * isc, a3 = v[4 * j + 3] * isc;
+      // ONES: every A element is exactly 1.0 and the host sets every weight to 1.0, so each k=128
+      // chunk must contribute exactly 128 and tot must be NBLK*128 everywhere. Any other number
+      // says what the plumbing is doing: 0 means the MMA never ran or D was not written, a
+      // multiple of 32 means a k-step is missing, garbage means the descriptor is wrong.
+      const float a0 = ONES ? 1.f : v[4 * j + 0] * isc, a1 = ONES ? 1.f : v[4 * j + 1] * isc;
+      const float a2 = ONES ? 1.f : v[4 * j + 2] * isc, a3 = ONES ? 1.f : v[4 * j + 3] * isc;
       const uint32_t w = cvt_e4x2(a0, a1) | (cvt_e4x2(a2, a3) << 16);
       *reinterpret_cast<uint32_t*>(smem + L::A_O + swz128((uint32_t)row, (uint32_t)(half * 64 + 4 * j))) = w;
     }
@@ -246,6 +253,13 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
   const float* rs = reinterpret_cast<const float*>(smem + L::R_O);
   const float* hs = reinterpret_cast<const float*>(smem + L::H_O);
   const float* bs2 = reinterpret_cast<const float*>(smem + L::B_O);
+  if (tid == 0) {
+    dbg[0] = (float)(su(smem) & 1023u);              // is the dynamic smem base 1024-aligned?
+    dbg[1] = (float)(su(smem + L::A_O) & 1023u);
+    dbg[2] = (float)(su(smem + L::W_O) & 1023u);
+    dbg[3] = (float)(*reinterpret_cast<const uint8_t*>(smem + L::A_O));        // first packed A byte
+    dbg[4] = (float)(*reinterpret_cast<const uint8_t*>(smem + L::W_O));        // first weight byte
+  }
   const int g = lane >> 2, q = lane & 3;
   const int r0 = 16 * warp + g, r1 = r0 + 8;
 
@@ -261,7 +275,7 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
       k10 = fmaf(d1, hs[b * 128 + c0], k10);
       k11 = fmaf(d1, hs[b * 128 + c1], k11);
     }
-    if constexpr (RAW) {
+    if constexpr (RAW || ONES) {
       // Bisection mode: the plain quantized matmul, with the centring, the scale, gamma, r, the
       // H correction and the bias all switched off. If this disagrees with the host the fault is
       // in the MMA plumbing - descriptor, swizzle, or the accumulator-to-(row, col) mapping -
@@ -287,7 +301,7 @@ static float bf16rt(float v) { __nv_bfloat16 h = __float2bfloat16(v); return __b
 
 static int g_pass = 0, g_fail = 0;
 
-template <int C, int NBLK, bool BKMAJOR, bool RAW = false>
+template <int C, int NBLK, bool BKMAJOR, bool RAW = false, bool ONES = false>
 void run(const char* tag, int mode) {
   static_assert(NBLK == (C + 127) / 128, "NBLK must be ceil(C/128)");
   std::mt19937 rng(1234 + mode * 17 + C);
@@ -322,7 +336,9 @@ void run(const char* tag, int mode) {
     }
   }
 
+  if (ONES) { for (auto& w : W) w = 1.0; }
   std::vector<double> ref_override;
+  if (ONES) ref_override.assign((size_t)64 * 128, (double)(NBLK * 128));
   // RAW bisection reference: the plain quantized matmul the kernel does with everything off.
   if (RAW) {
     std::vector<double> rr((size_t)64 * 128, 0.0);
@@ -383,17 +399,21 @@ void run(const char* tag, int mode) {
   cudaMalloc(&dh, hh.size() * 4); cudaMemcpy(dh, hh.data(), hh.size() * 4, cudaMemcpyHostToDevice);
   cudaMalloc(&db, 128 * 4);       cudaMemcpy(db, hb.data(), 128 * 4, cudaMemcpyHostToDevice);
   cudaMalloc(&dout, 64 * 128 * 4);
+  float* ddbg; cudaMalloc(&ddbg, 16 * 4); cudaMemset(ddbg, 0, 16 * 4);
 
   using L = Sm<C, NBLK>;
-  cudaFuncSetAttribute(ginProjK<C, NBLK, BKMAJOR, RAW>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
-  ginProjK<C, NBLK, BKMAJOR, RAW><<<1, 128, L::SMEM>>>(dx, dw, dg, dh, db, dout);
+  cudaFuncSetAttribute(ginProjK<C, NBLK, BKMAJOR, RAW, ONES>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
+  ginProjK<C, NBLK, BKMAJOR, RAW, ONES><<<1, 128, L::SMEM>>>(dx, dw, dg, dh, db, dout, ddbg);
   cudaError_t e = cudaDeviceSynchronize();
   if (e != cudaSuccess) {
     printf("  %-28s C=%-4d  LAUNCH/EXEC FAILED: %s\n", tag, C, cudaGetErrorString(e));
     ++g_fail; return;
   }
-  std::vector<float> got(64 * 128);
+  std::vector<float> got(64 * 128), dg5(16);
   cudaMemcpy(got.data(), dout, 64 * 128 * 4, cudaMemcpyDeviceToHost);
+  cudaMemcpy(dg5.data(), ddbg, 16 * 4, cudaMemcpyDeviceToHost);
+  if (ONES) printf("      smem base %%1024=%.0f  A %%1024=%.0f  W %%1024=%.0f  A[0]=0x%02x  W[0]=0x%02x  got[0]=%.4f want=%d\n",
+                   dg5[0], dg5[1], dg5[2], (unsigned)dg5[3], (unsigned)dg5[4], got[0], NBLK * 128);
 
   double worst = 0.0;
   for (int r = 0; r < 64; ++r) {
@@ -407,7 +427,7 @@ void run(const char* tag, int mode) {
   printf("  %-28s C=%-4d NBLK=%d B=%-7s worst per-row rel err %.3e  %s\n",
          tag, C, NBLK, BKMAJOR ? "k-major" : "n-major", worst, ok ? "PASS" : "FAIL");
   if (ok) ++g_pass; else ++g_fail;
-  cudaFree(dx); cudaFree(dw); cudaFree(dg); cudaFree(dh); cudaFree(db); cudaFree(dout);
+  cudaFree(ddbg); cudaFree(dx); cudaFree(dw); cudaFree(dg); cudaFree(dh); cudaFree(db); cudaFree(dout);
 }
 
 template <bool BK>
@@ -428,6 +448,11 @@ void suite() {
 int main() {
   printf("gin projection on the GPU, against a float64 LayerNorm-then-project reference\n");
   printf("tolerance 0.12 - e4m3 operands against float64, so ~4e-2 is the expected floor\n");
+  printf("\n-- unit: A and W all ones, so every answer must be NBLK*128 exactly --\n");
+  run<256, 2, true,  false, true>("all ones", 0);
+  run<256, 2, false, false, true>("all ones", 0);
+  run<384, 3, true,  false, true>("all ones", 0);
+
   printf("\n-- bisection: plain quantized matmul, every fused term switched off --\n");
   run<256, 2, true,  true>("raw matmul", 0);
   run<256, 2, false, true>("raw matmul", 0);
