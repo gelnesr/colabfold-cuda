@@ -269,6 +269,28 @@ int main(int argc, char** argv) {
   bad += exactE8<320, 320, 4, 1, false, 1>(n + 64, sms, 0);
   bad += exactE8<448, 448, 3, 1, false, 1>(n + 64, sms, 0);   // Mol-1's dominant width, padded to 384
   bad += exactE8<448, 448, 1, 1, false>(n, sms, 0);
+  // TRANSPOSED OUTPUT AT THE WIDE SHAPES. tr == 1 was exercised at 256/256/RG3 and nowhere else,
+  // which left the widths that matter untested in the one mode the gin fusion needs.
+  //
+  // Why it matters beyond coverage: with tr == 1 the pair box is {64, 1, 64} and the store's
+  // coordinates are (channel, a0+ar, b0), so a tile owns 64 consecutive i at ONE j -- which is
+  // exactly the tile the packed column gin consumes (ginw90many.cuh:151-168, src = tok*n + prow),
+  // while the gathered read stays consecutive. The fan-out from producer tile to consumer tile is
+  // 1 rather than 64 (af3/test_gin_store.py) with no strided read at all. If these are exact, the
+  // producer can hand the gin a whole tile at the wide widths, and it is already written.
+  //
+  // Adding cases only. No reference arithmetic is touched: exactE8's tr branch computes
+  // rt = (r % n)*n + r/n for the comparison and that line is unchanged.
+  printf("\n-- transposed output (tr=1) at the wide shapes --\n");
+  bad += exactE8<320, 320, 4, 1, false, 1>(n, sms, 1);
+  bad += exactE8<384, 384, 4, 1, false, 1>(n, sms, 1);
+  bad += exactE8<448, 448, 3, 1, false, 1>(n, sms, 1);
+  bad += exactE8<512, 512, 3, 1, false, 1>(n, sms, 1);
+  bad += exactE8<320, 320, 2, 1, true >(n, sms, 1);       // resident weights, the other holder
+  bad += exactE8<384, 384, 2, 1, true >(n, sms, 1);
+  bad += exactE8<320, 320, 4, 1, false, 1>(n + 64, sms, 1);   // and with a dry trailing warpgroup
+  bad += exactE8<448, 448, 3, 1, false, 1>(n + 64, sms, 1);
+
   printf("\n-- split ring: one slab a stage, a barrier each (WBUF == KSP) --\n");
   bad += exactE8<256, 256, 3, 1, false, 2, 2>(n, sms, 0);
   bad += exactE8<448, 448, 3, 1, false, 4, 4>(n, sms, 0);
