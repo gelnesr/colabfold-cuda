@@ -97,11 +97,11 @@ namespace goutw90 {
 // this cannot drift from the kernel that is actually running; only the gin ring is new.
 //
 // GNSLOT  total ring depth, in 16,384-byte slots.
-// GRA     put the ring in the dead pair tiles (free) instead of in fresh budget (paid).
+// NSLOT values are per-shape; see the table in test_ginring.cu.
 // CHECK   false instantiates the layout for its SIZE alone, so a probe may ask whether a shape
 //         fits without the class refusing to exist first - LayWT's convention, same reason.
 template <class OT, int C, int WD, int ROWS, int RG, int STG, int GNSLOT,
-          bool WRES = false, int WBUF = 1, int KSP = 1, bool GRA = true, bool CHECK = true>
+          bool WRES = false, int WBUF = 1, int KSP = 1, bool CHECK = true>
 struct LayWG {
   // WBUF and KSP spelled out rather than defaulted, because LayW's parameter list grew upstream
   // and a positional argument that still compiles is not the same as one that still means what it
