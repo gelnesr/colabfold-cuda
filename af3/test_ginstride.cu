@@ -44,12 +44,22 @@
 //   retiled  row r of the tile is pair element  (b0 + r)*n + ar    n apart
 //
 // Same bytes, same count, same destination registers; only the addresses differ.
+//
+// CORRECTED after KITE, issue 8 #8126019811, on two counts that both made the first numbers
+// flattering:
+//   - the gathered map gp.mx is CU_TENSOR_MAP_DATA_TYPE_UINT8, not BF16. A row is Wd BYTES, so
+//     320 at Mol-1's width and not 640. Halving the contiguous run per row is exactly the thing
+//     a strided read is sensitive to, so the first run measured an easier problem than the real
+//     one.
+//   - clamping the partial tail tile re-read row n-1 up to 40 times per 600, which is 40 free
+//     cache hits a tile in both arms. The tail is now MASKED, as the kernel masks it, and the
+//     byte count is the live rows only: sum over tiles of min(64, n - b0) is exactly n*n.
 template <int WD, bool RETILED>
 __global__ void __launch_bounds__(256, 1)
-strideK(const __nv_bfloat16* __restrict__ src, int n, int tilesRow, int tiles, int reps,
+strideK(const uint8_t* __restrict__ src, int n, int tilesRow, int tiles, int reps,
         float* __restrict__ sink) {
   const int tid = threadIdx.x;
-  const int per = WD / 8;                      // uint4 loads a row needs: 8 bf16 each
+  const int per = WD / 16;                     // uint4 loads a row needs: 16 bytes each
   float acc = 0.f;
   const int stride = (int)gridDim.x;
   for (int rep = 0; rep < reps; ++rep) {
@@ -61,13 +71,13 @@ strideK(const __nv_bfloat16* __restrict__ src, int n, int tilesRow, int tiles, i
       for (int u = tid; u < 64 * per; u += 256) {
         const int r = u / per, c = u - r * per;
         // The last tile of a row is partial: tilesRow*64 overruns n whenever n is not a multiple
-        // of 64, which is every length here. The real kernel masks those rows; this one clamps
-        // them, which keeps both arms in bounds and keeps the access PATTERN -- consecutive
-        // against n apart -- which is the only thing being measured.
-        const int rr = (b0 + r) < n ? (b0 + r) : n - 1;
-        const size_t elem = RETILED ? (size_t)rr * n + ar
-                                    : (size_t)ar * n + rr;
-        const uint4 v = __ldg(reinterpret_cast<const uint4*>(src + elem * WD) + c);
+        // of 64, which is every length here. MASK it, as the kernel does. Clamping instead --
+        // which is what this probe did first -- re-reads row n-1 up to 40 times per 600 and
+        // hands both arms that many free cache hits.
+        if (b0 + r >= n) continue;
+        const size_t elem = RETILED ? (size_t)(b0 + r) * n + ar
+                                    : (size_t)ar * n + (b0 + r);
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(src + elem * (size_t)WD) + c);
         acc += (float)(v.x + v.y + v.z + v.w);
       }
     }
@@ -80,9 +90,9 @@ static void run(int n, int reps, int sms) {
   const int tilesRow = (n + 63) / 64;
   const int tiles = tilesRow * n;              // one i, 64 j per tile, as goutw90K has it
   const size_t rows = (size_t)n * n;
-  const size_t bytes = rows * WD * 2;
+  const size_t bytes = rows * WD;              // UINT8, as gp.mx is
 
-  __nv_bfloat16* d = nullptr;
+  uint8_t* d = nullptr;
   if (cudaMalloc(&d, bytes) != cudaSuccess) {
     printf("  n=%-5d WD=%-4d SKIPPED (no room for %.1f GiB)\n", n, WD, bytes / 1073741824.0);
     return;
@@ -106,7 +116,9 @@ static void run(int n, int reps, int sms) {
   // ABBA, because one pair of timings on this box has been wrong by more than the effect before.
   const float a1 = time1(false), b1 = time1(true), b2 = time1(true), a2 = time1(false);
   const float A = 0.5f * (a1 + a2), B = 0.5f * (b1 + b2);
-  const double moved = (double)tiles * reps * 64.0 * WD * 2.0;
+  // Live rows only: sum over tiles of min(64, n - b0) is exactly n*n, so the masked arms move
+  // n*n*WD bytes a rep and the GB/s figure is of real traffic rather than of requests.
+  const double moved = (double)rows * reps * WD;
   printf("  n=%-5d WD=%-4d  flat %8.3f ms (%7.1f GB/s)   retiled %8.3f ms (%7.1f GB/s)   "
          "ratio %5.2fx\n",
          n, WD, A, moved / (A * 1e6), B, moved / (B * 1e6), B / A);
@@ -120,7 +132,8 @@ int main() {
   cudaDeviceProp pr{}; CK(cudaGetDeviceProperties(&pr, 0));
   printf("what WARP's retile costs on the input side: a gathered 64-row tile read with its rows\n"
          "consecutive, then with its rows n apart. Same bytes, same count, only the addresses.\n");
-  printf("%s, %d SMs\n\n", pr.name, pr.multiProcessorCount);
+  printf("%s, %d SMs. UINT8 rows of Wd bytes, partial tail tiles masked.\n\n",
+         pr.name, pr.multiProcessorCount);
   const int sms = pr.multiProcessorCount;
   printf("-- Mol-1 (WD 320 and 448) --\n");
   run<320>(600, 4, sms);
