@@ -41,7 +41,13 @@ namespace goutw90 {
 template <class OT, int C, int WD, int ROWS, int RG, int STG, int NSLOT, bool ALIAS, bool WRES = true, bool CHECK = true,
           bool TRA = false>
 struct LayWT {
-  using B = LayW<OT, C, WD, ROWS, RG, STG, WRES, CHECK>;
+  // WBUF and KSP explicitly, NOT defaulted past: upstream added them at positions 8 and 9 and this
+  // line used to pass CHECK as the 8th argument. bool converts to int, so CHECK == true silently
+  // became WBUF == 1, which turns WSHARE on wherever WRES is false - at C == 320, the only such
+  // trans case - and recomputes WBYTES as WSEG instead of WONE. It compiled without a word.
+  // The transition kernel loads its own weight blocks (see the !WRES arm in the hidden loop); it
+  // does not use the projection's shared-block path, so WBUF is 0 and KSP is 1 here by design.
+  using B = LayW<OT, C, WD, ROWS, RG, STG, WRES, 0, 1, CHECK>;
   static constexpr int EB = B::EB, KPS = B::KPS, WDP = B::WDP, CP = B::CP, KSL = B::KSL;
   static constexpr int NBLK = B::NBLK, KLIVE = B::KLIVE;
   static constexpr bool KHALF = B::KHALF;
