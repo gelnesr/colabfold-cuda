@@ -5,8 +5,46 @@
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
 #include "tu_common.cuh"
+#include "ginmoments.cuh"
 
 namespace ginw90 {
+// The moment reader (WARP, issue 5 #8106710556). At a width whose LF_GIN_MOMENTS_<C> is on, the
+// COLUMN-direction ginw90ManyK takes the LayerNorm moments the row-direction goutw90K already
+// wrote instead of re-deriving them. With LF_GIN_MOMENTS_DEBUG=1, LF_GIN_VERIFY=1 additionally
+// keeps the reduction, uses it, and compares the two (see ginmoments.cuh).
+// Per width, compile-time, shared with the producer (ginmoments.cuh).
+inline bool ginReaderOn(int C) { return ginmoments::at(C); }
+#if LF_GIN_MOMENTS_DEBUG
+inline bool ginVerifyRequested() { static const bool v = getenv("LF_GIN_VERIFY") && atoi(getenv("LF_GIN_VERIFY")) != 0; return v; }
+#else
+inline bool ginVerifyRequested() { return false; }
+#endif
+// Fault injection for VERIFY (KITE, issue 5 #8112777578), debug only: LF_GIN_SWAP_ROW=1 makes the
+// comparison read the ADJACENT pair element's moments instead of its own. A correct predicate must
+// trip on it; the old 1% moment check did not, because two neighbouring rows agree to 0.4% on the
+// sum of squares while their variances differ by all of themselves.
+#if LF_GIN_MOMENTS_DEBUG
+inline bool ginSwapRowRequested() { static const bool v = getenv("LF_GIN_SWAP_ROW") && atoi(getenv("LF_GIN_SWAP_ROW")) != 0; return v; }
+#else
+inline bool ginSwapRowRequested() { return false; }
+#endif
+// "Not asked for" and "asked for and unavailable" must not be the same answer (KITE, issue 5
+// #8111857578). Returning null for both let a VERIFY run whose counter failed to allocate fall
+// through to the plain reader arm in launchE4_ManyTU: an unverified run that still prints zero
+// mismatches, because nothing ever compared. Asking and failing is fatal instead.
+inline unsigned long long* ginVerifyBuf() {
+  if (!ginVerifyRequested()) return nullptr;
+  if (!lf_stats::VCNT) {
+    // [0] rows compared, [1] moment mismatches, [2] nonfinite moments, [3] worst normalised
+    // channel difference as a float bit pattern
+    if (cudaMalloc(&lf_stats::VCNT, 4 * sizeof(unsigned long long)) != cudaSuccess) {
+      cudaGetLastError(); lf_stats::VCNT = nullptr; return nullptr;   // asked for and unavailable; the caller must stop
+    }
+    cudaMemset(lf_stats::VCNT, 0, 4 * sizeof(unsigned long long));
+    lf_stats::armDump();   // rows compared is reported beside the producer counts
+  }
+  return lf_stats::VCNT;
+}
 #ifndef LF_GIN_KTAIL
 #define LF_GIN_KTAIL 1
 #endif
@@ -46,6 +84,10 @@ struct Params {
   CUtensorMap tm_vt;           // (PACK: the values' halves of the blocks, as words [block][4][512], a 4 KB box: two heads)
   uint8_t* kvPack = nullptr;
   float q8s = 0.f;             // (LF_Q16_BYTES: ginw90F16K256 with f16 sums stores the queries times this, and the gates times 16, as e4m3, tm_vt, in the 8-bit mode's places)
+  // The LayerNorm moments the producing gout wrote, in pair-element order. null = reduce here.
+  const float2* statsIn = nullptr;
+  bool statsSwap = false;               // VERIFY fault injection only (LF_GIN_SWAP_ROW)
+  unsigned long long* vcnt = nullptr;   // VERIFY arm only (LF_GIN_VERIFY)
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -2134,6 +2176,29 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)NQ, 1},
                           {(uint64_t)C, (uint64_t)NQ * C}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
       const int t64 = kvPack ? n * ((n + 63) / 64) : (int)((rows + 63) / 64);      // (its warpgroups take 64 rows each: three a tile)
+      // Only the COLUMN direction has a producer ahead of it: pairtrack runs pairAttention1 (row,
+      // tr=false) and then pairAttention2 (column, tr=true), so the row gout's output is exactly
+      // what the column gin normalises. The row gin is fed by the triangle update and has no
+      // moments to read. ARMED is the producer's whole-plane verdict for THIS pass, so the width
+      // and n must match what it armed; it is cleared on every pass, so one whose producer never
+      // ran cannot inherit a previous pass's true.
+      p.statsIn = (ginReaderOn(C) && tr && lf_stats::SINK && lf_stats::ARMED &&
+                   lf_stats::ARMED_N == (int)n) ? lf_stats::SINK : nullptr;
+      // Cleared on BOTH directions, not only after a read. The row-direction consumer runs
+      // before the row-direction producer, so clearing here makes the latch exactly one
+      // producer/consumer pair long: a column pass reads only what the row producer of its own
+      // block armed, even when that producer is bypassed and never reaches its own clear
+      // (PLUMB, issue 5 #8111879949).
+      lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
+      p.statsSwap = p.statsIn && ginSwapRowRequested();
+      p.vcnt = p.statsIn ? ginVerifyBuf() : nullptr;
+      // Asked for and unavailable is NOT the same as not asked for. Without this the launcher
+      // below would pick the plain reader arm on a null counter and the run would still report
+      // "mismatches 0", having compared nothing (KITE, issue 5 #8111857578). Stop instead.
+      if (p.statsIn && !p.vcnt && ginVerifyRequested()) {
+        fprintf(stderr, "ginw90: LF_GIN_VERIFY=1 but the compare counter could not be allocated; refusing to run the unverified arm\n");
+        lfExit(1);
+      }
       launchE4_ManyTU(C, (unsigned)std::min((t64 + 2) / 3, tri90::smCount()), kvPack != nullptr, p, STREAM);
       return true;
     }

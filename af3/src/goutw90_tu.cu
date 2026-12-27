@@ -120,16 +120,67 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
   // tiling. Below the cutoff keep the GEMM. The cutoff lives here rather than in pairtrack.cuh so
   // that changing it is a 5-second rebuild of this unit instead of a 29-minute rebuild of all 23.
   if (p.n < 256) return false;
+  // Latch regression hook (KITE, issue 5 #8111893007), debug only: LF_GOUT_SKIP_ROW=k bypasses the
+  // k-th row pass entirely, before either counter, while leaving both neighbouring column passes
+  // eligible. A correct latch then loses exactly the one column plane that followed it: at 600
+  // tokens, 799 arms and 287,640,000 rows compared instead of 800 and 288,000,000.
+#if LF_GIN_MOMENTS_DEBUG
+  static const int skipRow = getenv("LF_GOUT_SKIP_ROW") ? atoi(getenv("LF_GOUT_SKIP_ROW")) : 0;
+  if (skipRow && p.rowPass) { static int rowSeen = 0; if (++rowSeen == skipRow) return false; }
+#endif
+  // The moment sink (WARP, issue 5 #8106710556): one n x n float2 plane that the producing
+  // goutw90K writes and the consuming ginw90ManyK reads. The CALLER owns it now - pairtrack takes
+  // it from the named scratch arena, which is fatal on failure - so there is no path where a
+  // short allocation silently turns the reader off and moves the summation order.
+  Params pw = p;
+  lf_stats::SINK = pw.stats;
+  // WHOLE PLANE ONLY, and decided ONCE per pass before any launch, not per chunk
+  // (PLUMB, issue 5 #8109424830). gp.tiles = (prs / n) * tilesRow, so the pass is one unchunked
+  // plane exactly when tiles == n * tilesRow. There is then no schedule under which half a plane
+  // carries moments. ARMED is cleared here and set only where a stats kernel actually launches.
+  // Mode 1 arms the ROW pass only -- p.rowPass, not !p.tr. Mode 2 keeps both directions as a
+  // diagnostic; it writes 800 column planes at 600 tokens that no consumer ever reads.
+  const bool wholePlane = p.tiles == p.n * p.tilesRow;
+  const bool armStats = pw.stats && wholePlane && (LF_GIN_MOMENTS_BOTH || p.rowPass);
+  lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
+  // Counted on WIDTH, not on pointer presence (KITE, issue 5 #8113966027). Now that the caller
+  // only requests a sink on a pass that can publish, `pw.stats` is null on the chunked and
+  // column passes -- so counting on it would stop counting exactly the passes the coverage
+  // diagnostic exists to see, and a run that never armed would look like a run that never ran.
+  // ginmoments::at(C) is the same predicate the caller gates the request on, minus the two
+  // per-pass conditions, so PASSES/WHOLE keep their old meaning: at 600 tokens, 1600/1600 with
+  // 800 arms, and 1599/1599 with 799 under LF_GOUT_SKIP_ROW.
+  if (ginmoments::at(C)) { lf_stats::armDump(); ++lf_stats::PASSES; if (wholePlane) ++lf_stats::WHOLE; }
+  // ONE table (KITE, issue 5 #8110975868). `go` forwards the SAME nine shape constants to either
+  // the stats twin or the shipped kernel, with if constexpr restricting the twin to the widths
+  // whose consumer can read moments. There is no second shape list, so the two cannot drift -- an
+  // earlier version kept a mirror table and LF_GOUTW_RING320 had already moved the live 320 arm
+  // out from under it. A width without a stats twin simply launches the shipped kernel with ARMED
+  // left clear, so a stale sink can never be read.
   auto go = [&](auto cc, auto ww, auto rr, auto ss, auto wr, auto wb, auto kp, auto bo, auto nd) {
     constexpr int CV = decltype(cc)::value, WV = decltype(ww)::value;
     constexpr int RGV = decltype(rr)::value, STGV = decltype(ss)::value, WBV = decltype(wb)::value;
     constexpr int KPV = decltype(kp)::value;
     constexpr bool WRV = decltype(wr)::value, BOV = decltype(bo)::value, NDV = decltype(nd)::value;
     using L = LayW<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV>;
+    const unsigned grid = (unsigned)std::min((p.tiles + RGV - 1) / RGV, sms);
+    // The moments are summed over the C channels the epilogue writes, so Wd does not enter; the
+    // restriction is on the consumer, which reads them only in ginw90ManyK at 256 and 320.
+    constexpr bool STATS_OK = ginmoments::at(CV);
+    if constexpr (STATS_OK) {
+      if (armStats) {
+        static LF_TLS bool as = false;
+        lf_tu::setSmemOnce((goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV, BOV, NDV, true>), as, (size_t)L::SMEM, "goutw90::goutw90K<e4m3,stats>");
+        goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV, BOV, NDV, true>
+            <<<grid, L::NTHR, L::SMEM, stream>>>(pw);
+        lf_stats::ARMED = true; lf_stats::ARMED_N = p.n; ++lf_stats::ARMS;
+        return true;
+      }
+    }
     static LF_TLS bool a = false;
     lf_tu::setSmemOnce((goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV, BOV, NDV>), a, (size_t)L::SMEM, "goutw90::goutw90K<e4m3>");
     goutw90K<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, WRV, WBV, KPV, BOV, NDV>
-        <<<(unsigned)std::min((p.tiles + RGV - 1) / RGV, sms), L::NTHR, L::SMEM, stream>>>(p);
+        <<<grid, L::NTHR, L::SMEM, stream>>>(pw);
     return true;
   };
   // Wd = heads * D, so a pair width of 256 can arrive with Wd 128/256/384/512 depending on the head

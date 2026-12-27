@@ -29,6 +29,7 @@
 #ifndef LF_GOUTW90
 #define LF_GOUTW90 0
 #endif
+#include "ginmoments.cuh"   // (the moment handoff's per-width switches; both sides read it)
 // The top k slab of a padded width is half TMA zero fill, so half its k-steps multiply by zero and
 // are skipped. Build with --define=LF_GOUTW_KTAIL=0 to emit the full tile instead: same results,
 // more work, which is the control that says what the trim is worth. (KITE's LF_TRI_KTAIL in
@@ -51,6 +52,13 @@
 #endif
 #ifndef LF_GOUTW448
 #define LF_GOUTW448 0        // (448 channels, the weights a slab at a time)
+#endif
+// 384 channels, OpenDDE. The arm GOUTW_CASE(384, 384, 2, 1, true) has been built all along but the
+// width list at pairtrack.cuh never named 384, so nothing could reach it (GENIE, issue 5
+// #8112762916). It has no timing of its own, so it gets its own switch and waits for one like 448
+// and 512 do, rather than being folded into a neighbour's score (PLUMB, #8112920102).
+#ifndef LF_GOUTW384
+#define LF_GOUTW384 0
 #endif
 namespace goutw90 {
 
@@ -176,6 +184,14 @@ struct Params {
   // the GEMM's alpha. Default 1 so every 16-bit site and every test is unchanged, bit for bit:
   // multiplying an f32 accumulator by 1.0f is exact.
   float alpha = 1.f;
+  // {sum, sum of squares} over C channels, per pair element, in pair-element order. null = none.
+  float2* stats = nullptr;
+  // Which of the two grid-attention directions this pass is -- NOT `tr`. `tr` is the output
+  // LAYOUT, and pairtrack sets it false in both passes because trOutWhole has already transposed
+  // g8, so `!tr` is true in the column pass too (PLUMB, issue 5 #8111879949). Only the row pass
+  // may arm the column consumer; `tr` armed both, which paid for 800 plane writes nobody read and
+  // left the latch set after the consumer had cleared it.
+  bool rowPass = false;
 };
 
 // Defined in goutw90_tu.cu, as gout90's tu_launchGout is: the kernel lives in its own translation
@@ -266,7 +282,7 @@ template <class OT, int KLO, bool SD0, bool HALF, int BK0> struct Seg<OT, KLO, K
 // on the MMA chain and the order the residual is added - so correctness is settled first and the
 // double buffering gout90K carries is put back afterwards, measured.
 template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1,
-          bool BOUS = false, bool NDIV = false>
+          bool BOUS = false, bool NDIV = false, bool STATS = false>
 __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -334,6 +350,10 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
     // one column block's weight in every NBLK, which is 1 of 3 at 320 and 1 of 4 at 448. Column
     // blocks are independent outputs, so visiting them in the other order changes nothing any
     // element sees: the saving is bit-exact, not an approximation.
+    // STATS: this tile's two output rows accumulate their moments across the column blocks, so the
+    // sums span all C channels by the time the nbi loop ends.
+    float gs0 = 0.f, gq0 = 0.f, gs1 = 0.f, gq1 = 0.f;
+    (void)gs0; (void)gq0; (void)gs1; (void)gq1;
 #pragma unroll 1
     for (int nbi = 0; nbi < L::NBLK; ++nbi) {
       const int nb = (BOUS && (k & 1)) ? (L::NBLK - 1 - nbi) : nbi;
@@ -502,8 +522,19 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
         uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nbb >> 3) * 8192 + swz(rl, (uint32_t)((nbb & 7) * 16)) + 4 * q);
         uint32_t* r1 = r0 + 8 * 128 / 4;
         const uint32_t x0 = *r0, x1 = *r1;
-        *r0 = packB(bflo(x0) + (acc[4 * nbb] * al + b.x), bfhi(x0) + (acc[4 * nbb + 1] * al + b.y));
-        *r1 = packB(bflo(x1) + (acc[4 * nbb + 2] * al + b.x), bfhi(x1) + (acc[4 * nbb + 3] * al + b.y));
+        const uint32_t y0 = packB(bflo(x0) + (acc[4 * nbb] * al + b.x), bfhi(x0) + (acc[4 * nbb + 1] * al + b.y));
+        const uint32_t y1 = packB(bflo(x1) + (acc[4 * nbb + 2] * al + b.x), bfhi(x1) + (acc[4 * nbb + 3] * al + b.y));
+        *r0 = y0;
+        *r1 = y1;
+        // Taken from the ROUNDED values that are actually stored, inside the expression that stores
+        // them, so whatever a given arm writes is what gets summed. That makes the moments correct
+        // independently of WB, KP, NDIV and BOUS. The dead half of a padded tail block is excluded
+        // on nbb alone, exactly as the bias above is.
+        if constexpr (STATS) if (!(otail && nbb >= 8)) {
+          const float a0 = bflo(y0), c0 = bfhi(y0), a1 = bflo(y1), c1 = bfhi(y1);
+          gs0 += a0 + c0; gq0 = fmaf(a0, a0, fmaf(c0, c0, gq0));
+          gs1 += a1 + c1; gq1 = fmaf(a1, a1, fmaf(c1, c1, gq1));
+        }
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
@@ -517,6 +548,34 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
         asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       }
       barSync(1 + wg);
+    }
+    // The four lanes of a row hold quarters of its channels; one butterfly over 2 lanes makes the
+    // sums whole. `live` matters: with WSHARE a dry warpgroup still runs every barrier with t = 0,
+    // and must not write row 0's moments (KITE, issue 5 #8109215018).
+    if constexpr (STATS) if (live && p.stats) {
+#pragma unroll
+      for (int o = 1; o <= 2; o <<= 1) {
+        gs0 += __shfl_xor_sync(0xffffffffu, gs0, o); gq0 += __shfl_xor_sync(0xffffffffu, gq0, o);
+        gs1 += __shfl_xor_sync(0xffffffffu, gs1, o); gq1 += __shfl_xor_sync(0xffffffffu, gq1, o);
+      }
+      if (q == 0) {
+        // pairtrack builds mp with dims {C, n, n} and strides {C*2, n*C*2}, so the element at
+        // (i, j) is linear j + i * n. For tr == false the row index is the SECOND coordinate, so
+        // the slot is colA * n + rowA -- and the eight storing lanes hold consecutive rowA, which
+        // makes that order 128 contiguous bytes rather than eight strided sectors.
+        const int rowA = b0 + 16 * (int)wiw + (int)g, colA = p.a0 + ar;
+        if (colA < p.n) {
+          const bool tr = p.tr;
+          if (rowA < p.n) {
+            const size_t ix = tr ? (size_t)rowA * p.n + colA : (size_t)colA * p.n + rowA;
+            p.stats[ix] = make_float2(gs0, gq0);
+          }
+          if (rowA + 8 < p.n) {
+            const size_t ix = tr ? (size_t)(rowA + 8) * p.n + colA : (size_t)colA * p.n + (rowA + 8);
+            p.stats[ix] = make_float2(gs1, gq1);
+          }
+        }
+      }
     }
   }
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
