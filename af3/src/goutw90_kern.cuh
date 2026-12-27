@@ -41,12 +41,9 @@ namespace goutw90 {
 template <class OT, int C, int WD, int ROWS, int RG, int STG, int NSLOT, bool ALIAS, bool WRES = true, bool CHECK = true,
           bool TRA = false>
 struct LayWT {
-  // WBUF and KSP explicitly, NOT defaulted past: upstream added them at positions 8 and 9 and this
-  // line used to pass CHECK as the 8th argument. bool converts to int, so CHECK == true silently
-  // became WBUF == 1, which turns WSHARE on wherever WRES is false - at C == 320, the only such
-  // trans case - and recomputes WBYTES as WSEG instead of WONE. It compiled without a word.
-  // The transition kernel loads its own weight blocks (see the !WRES arm in the hidden loop); it
-  // does not use the projection's shared-block path, so WBUF is 0 and KSP is 1 here by design.
+  // WBUF and KSP spelled out: CHECK is LayW's TENTH argument, and passing it eighth makes it
+  // WBUF == 1, which turns WSHARE on wherever WRES is false. This kernel streams its own weight
+  // block (the !WRES arm below), so the projection's shared-block path is not wanted here.
   using B = LayW<OT, C, WD, ROWS, RG, STG, WRES, 0, 1, CHECK>;
   static constexpr int EB = B::EB, KPS = B::KPS, WDP = B::WDP, CP = B::CP, KSL = B::KSL;
   static constexpr int NBLK = B::NBLK, KLIVE = B::KLIVE;
@@ -125,22 +122,14 @@ struct LayWT {
   // Forcing it anyway would drive the C == 128 consumers from their present 168 registers down to
   // 160 - and C == 128 at RG == 3 is the width this fusion already WINS at (-9.6% at n=800). So
   // the producer is taken only where it is free, and the widths that cannot have it are untouched.
-  // Affordability is necessary, not sufficient. At RG == 2 the consumers are ALREADY over -
-  // REG 255, STACK 24, 28 bytes spilled both ways - so 240 with the issue work and its integer
-  // divides removed is the trade actually on offer.
-  //
-  // GENIE 2026-12-27: RG == 1 (C == 320, NBLK == 3) now has its number. Rebased onto ba044a3c and
-  // compiled with -Xptxas -v, that instantiation reports REG 255, a 528-byte frame and 868/1008
-  // bytes spilled - not the 240-vs-255 trade the note here used to weigh, but a kernel a kilobyte
-  // a thread over what it can hold. The earlier text said this width "keeps what it has until
-  // there is a number saying otherwise"; this is that number.
-  //
-  // The cap at RG == 1 is the ARCHITECTURAL 255 a thread, not the CTA pool: one math warpgroup
-  // plus a 24-register producer is 128*256 + 128*24 = 35,840 of 65,536. So unlike RG == 2 the
-  // producer costs the consumers no registers at all here - they keep the hardware maximum and
-  // simply stop carrying the TMA issue, the integer divides and the tensormap addressing. That
-  // is why MAXNREG is derived rather than fixed at 240: the same expression gives 240 at RG == 2,
-  // leaving that width bit-for-bit as it was, and 256 at RG == 1.
+  // At RG == 2 the consumers are already over (REG 255, 28 bytes spilled both ways), so 240 with
+  // the issue work removed is the trade on offer. At RG == 1 the limit is the architectural 255 a
+  // thread, not the pool - 128*256 + 128*24 = 35,840 of 65,536 - so the producer costs those
+  // consumers nothing and they keep the maximum. Hence MAXNREG is derived: 240 at RG == 2, which
+  // leaves that width exactly as it was, and 256 at RG == 1.
+  // Measured at 320 (RG == 1): the producer moved the frame 528 -> 416 B and spill loads
+  // 1008 -> 1220. It does not pay there yet - acc[NBLK][64] is 192 registers live across the
+  // hidden loop at that width - and is kept only so the wiring exists if that changes.
   static constexpr int MAXNREG_RAW = (65536 - 128 * 24) / (RG * 128) / 8 * 8;
   static constexpr int MAXNREG = MAXNREG_RAW > 256 ? 256 : MAXNREG_RAW;
   static constexpr bool PROD = (RG <= 2) && ((RG * 128 * MAXNREG + 128 * 24) <= 65536);
@@ -320,8 +309,7 @@ __global__ void __launch_bounds__(LayWT<OT, C, WD, ROWS, RG, STG, NSLOT, true, W
     }
     return;
   }
-  // Literal per case rather than an operand: setmaxnreg takes an immediate. RG == 2 -> 240 (what
-  // it has always been), RG == 1 -> 256, the hardware maximum, because the pool is nearly empty.
+  // A literal per case: setmaxnreg takes an immediate operand.
   if constexpr (L::PROD) {
     if constexpr (L::MAXNREG >= 256) asm volatile("setmaxnreg.inc.sync.aligned.u32 256;\n" ::: "memory");
     else                             asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
