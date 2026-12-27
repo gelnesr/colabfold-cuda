@@ -165,6 +165,41 @@ struct LayWG {
   static_assert(!CHECK || MAXNREG >= ALLOC,
                 "goutw90_gin: setmaxnreg.inc below the launch allocation is not an increase");
 
+  // ---- where the consumer's e4m3 staging lives -----------------------------------------------
+  //
+  // Before the projection MMAs, ginw90ManyK stages ROWS x CP bytes of e4m3 per 64-row group - the
+  // LayerNormed, packed, swizzled pair rows that become the A operand. Stage 2 has to put that
+  // somewhere, and the ring has already taken the pair halves.
+  //
+  // It goes in the GATHERED half, which is dead the moment the epilogue has consumed it. And the
+  // fit is exact rather than lucky: XT is ROWS * WDP and the need is ROWS * CP, and WDP == CP
+  // whenever WD == C, because both are that number padded up to a multiple of 128. So at every
+  // shape where the reduction width equals the pair width - 256/256, 320/320, 384/384, 512/512 -
+  // the dead gathered tile is EXACTLY the staging buffer, to the byte, with nothing left over and
+  // nothing borrowed.
+  //
+  //    C    WD   RG  STG |    XT   dead total   need CP*ROWS*RG   short
+  //   128  128    3   2  |  8192       49,152           24,576       0
+  //   256  128    5   1  |  8192       40,960           81,920  40,960   <- WD < C
+  //   256  256    5   1  | 16384       81,920           81,920       0
+  //   256  384    3   1  | 24576       73,728           49,152       0
+  //   256  512    2   1  | 32768       65,536           32,768       0
+  //   320  320    4   1  | 24576       98,304           98,304       0
+  //   384  384    2   1  | 24576       49,152           49,152       0
+  //   512  512    3   1  | 32768       98,304           98,304       0
+  //
+  // Only WD < C comes up short, and there the ring gives slots back: a slot is 16,384 bytes of
+  // pair half, and handing GIVEBACK of them to staging still leaves GNSLOT - GIVEBACK of
+  // lookahead. At 256/WD=128 that is 5 - 3 = 2, which is the minimum that is not stage 1's
+  // zero-lookahead trap.
+  static constexpr int XNEED  = B::CP * ROWS;            // staging bytes one warpgroup needs
+  static constexpr int XHAVE  = B::XT * STG;           // dead gathered bytes one warpgroup owns
+  static constexpr int XSHORT = (XNEED > XHAVE) ? (XNEED - XHAVE) * RG : 0;
+  static constexpr int GIVEBACK = (XSHORT + GSLOT - 1) / GSLOT;
+  static constexpr int LOOKAHEAD = GNSLOT - GIVEBACK;
+  static_assert(!CHECK || LOOKAHEAD >= 2,
+                "goutw90_gin: staging ate the ring - fewer than two slots of lookahead left");
+
   // Reported, not used, so a probe can print what a shape would actually get.
   static constexpr int FREE_SLOTS = ALIASED;
   static constexpr int PAID_SLOTS = XTRA;
