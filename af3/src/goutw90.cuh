@@ -648,15 +648,15 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
             const uint32_t* rp = GIN_AT(nbb);
             const uint32_t x0 = *rp, x1 = *(rp + 8 * 128 / 4);
             const float g0 = gam[8 * nbb + 2 * q], g1 = gam[8 * nbb + 2 * q + 1];
-            w0 = ginw90::cvt_e4x2((bflo(x0) - m0) * g0 * i0, (bfhi(x0) - m0) * g1 * i0);
-            w1 = ginw90::cvt_e4x2((bflo(x1) - m1) * g0 * i1, (bfhi(x1) - m1) * g1 * i1);
+            w0 = gcvt_e4x2((bflo(x0) - m0) * g0 * i0, (bfhi(x0) - m0) * g1 * i0);
+            w1 = gcvt_e4x2((bflo(x1) - m1) * g0 * i1, (bfhi(x1) - m1) * g1 * i1);
           }
           if (isLast) {
             ghold[2 * nbb] = (uint16_t)w0;
             ghold[2 * nbb + 1] = (uint16_t)w1;
           } else {
-            *reinterpret_cast<uint16_t*>(astg + ginw90::swz128(rl, (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w0;
-            *reinterpret_cast<uint16_t*>(astg + ginw90::swz128(rl + 8, (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w1;
+            *reinterpret_cast<uint16_t*>(astg + gswz128(rl, (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w0;
+            *reinterpret_cast<uint16_t*>(astg + gswz128(rl + 8, (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w1;
           }
         }
 #undef GIN_AT

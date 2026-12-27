@@ -309,6 +309,29 @@ struct LayWG {
 // inside kernel templates; a member function of a class template does not get that latitude, and
 // the first build of this file failed on exactly that. Spelling the three instructions out here
 // costs nothing and makes the header includable at any point in the TU.
+// The A operand's two primitives, spelled out here rather than reached for across headers. They
+// are three lines each and transcribed from ginw90.cuh:99 and :114, and the fused kernel's
+// translation unit does not otherwise include that header. Copying three lines is cheaper than an
+// include that drags a second kernel family into every build of this one, and the names are
+// prefixed so neither can be confused with goutw90's own `swz`.
+//
+// swz128 XORs the byte offset with (r & 7) << 4, a multiple of 16, which leaves the low four bits
+// untouched. That is why an even column and the one above it stay a 2-byte aligned pair and the
+// pack can store them together.
+__device__ __forceinline__ uint32_t gswz128(uint32_t r, uint32_t cb) {
+  return r * 128u + (cb ^ ((r & 7u) << 4));
+}
+// The destination is .b16, not .b32, and the operand order is (b, a): `a` lands in the LOW byte.
+__device__ __forceinline__ uint32_t gcvt_e4x2(float a, float b) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  uint16_t e;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(b), "f"(a));
+  return (uint32_t)e;
+#else
+  (void)a; (void)b; return 0u;
+#endif
+}
+
 __device__ __forceinline__ void gbInit(uint64_t* b, uint32_t n) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"((uint32_t)__cvta_generic_to_shared(b)), "r"(n) : "memory");
 }
