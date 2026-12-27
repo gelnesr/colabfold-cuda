@@ -105,9 +105,9 @@ template <class OT, int C, int WD, int ROWS, int RG, int STG, int GNSLOT,
 struct LayWG {
   // WBUF and KSP spelled out rather than defaulted, because LayW's parameter list grew upstream
   // and a positional argument that still compiles is not the same as one that still means what it
-  // did. CHECK is passed false: this layout does its OWN budget assertion below, over a total the
-  // row half alone does not know about.
-  using B = LayW<OT, C, WD, ROWS, RG, STG, WRES, WBUF, KSP, false>;
+  // did. LayW takes nine and has no CHECK of its own; the budget assertion below is this layout's,
+  // over a total the row half alone does not know about.
+  using B = LayW<OT, C, WD, ROWS, RG, STG, WRES, WBUF, KSP>;
 
   static constexpr int PT    = B::PT;        // 16,384 at every width: one column block, 64 rows, bf16
   static constexpr int GSLOT = 16384;        // one 128k x 128n e4m3 weight block - width-independent,
@@ -130,14 +130,37 @@ struct LayWG {
   static constexpr int NBLK = B::CP / 128;    // column blocks - 1 ONLY at C == 128
 
   // THE LAST COLUMN BLOCK IS NEVER STAGED. When the nbi loop ends, block NBLK-1's output is still
-  // in the consumers' accumulator registers, so it can be centred and packed straight into the
-  // dead pool afterwards. Only NBLK-1 blocks need to survive the loop.
+  // sitting in sP - the pair half is written by the epilogue, TMA'd to global, and then not
+  // touched again until the NEXT tile row's nbi == 0. So the last block can be centred and packed
+  // straight into the dead pool after the loop, and only NBLK-1 blocks have to survive it.
+  //
+  // (It is sP, not the accumulator registers. The distinction is not cosmetic: see the e4m3
+  // sourcing note below.)
   //
   // At C == 128 that is NBLK-1 == 0 and A VANISHES. Which is the width lock stated exactly:
   // gout90::FUSE_GIN is free at 128 not because 128 is small but because one column block means
   // there is no earlier block to keep. Every wider pair width pays RG*ROWS*(CP-128) bytes for the
   // privilege, and that is what costs three of the eight shapes a warpgroup.
   static constexpr int ASZ = RG * ROWS * (B::CP - 128);
+
+  // ... and where the last block lands once the loop is over: the dead pool, after the ring.
+  // ROWS * 128 of e4m3 per warpgroup.
+  static constexpr int LAST_O = GNSLOT * GSLOT;
+  static constexpr int LASTSZ = RG * ROWS * 128;
+  static_assert(!CHECK || LAST_O + LASTSZ <= DEAD,
+                "goutw90_gin: the ring plus the last block's packed rows overrun the dead pool");
+
+  // THE e4m3 MUST BE PACKED FROM THE STORED bf16, NOT FROM THE f32 ACCUMULATOR.
+  //
+  // ginw90ManyK reads this pair back from global, where it is bf16, and LayerNorms what it finds
+  // there. Packing the fused A operand from the f32 accumulator instead would LayerNorm values
+  // that are half an ulp better than the ones the separate kernel sees, and the fused and unfused
+  // paths would disagree on every element for no stated reason. The epilogue's own STATS moments
+  // already take this care - they are accumulated from the rounded bf16 actually stored, not from
+  // the accumulator - and this is the same requirement for the same reason.
+  //
+  // So the centring reads sP after the store, costing an extra smem read of 16,384 B a block, and
+  // the fusion stays bit-comparable against the unfused arm.
 
   static constexpr int HB_PER = ((NBLK - 1) * 128 + 128) * 4;   // (NBLK-1) H blocks + one B block
   static constexpr int HB     = GNSLOT * HB_PER;
