@@ -49,16 +49,25 @@ static CUtensorMap makeMap(void* base, const uint64_t* dims, const uint64_t* str
 __device__ __forceinline__ uint32_t su(const void* p) {
   return (uint32_t)__cvta_generic_to_shared(p);
 }
+// Transcribed from flash90_keepkv_tu.cu:30-40, not written from memory. The first version of
+// this file had three differences from the shipped form and spun forever at 100% GPU:
+//   - .shared.b64 rather than .shared::cta.b64
+//   - `_` as the arrive.expect_tx state sink rather than a declared .b64 register, which is
+//     what left the transaction count unset so the barrier could never complete
+//   - the wait as a branch loop inside one asm block rather than a C while around a try_wait
+//     plus selp, which is the form the rest of this codebase uses for a reason
 __device__ __forceinline__ void barInit(uint64_t* b, int c) {
-  asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory");
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory");
 }
 __device__ __forceinline__ void barExpect(uint64_t* b, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;\n"
+  asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n"
                :: "r"(su(b)), "r"(bytes) : "memory");
 }
 __device__ __forceinline__ void barWait(uint64_t* b, uint32_t ph) {
-  asm volatile("{\n.reg .pred p;\nWT: mbarrier.try_wait.parity.shared.b64 p, [%0], %1;\n"
-               "@p bra DN;\nbra WT;\nDN:\n}\n" :: "r"(su(b)), "r"(ph) : "memory");
+  uint32_t ok = 0;
+  while (!ok)
+    asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+                 " selp.u32 %0, 1, 0, p;\n}\n" : "=r"(ok) : "r"(su(b)), "r"(ph) : "memory");
 }
 // 2D load: today's flattened map. 3D load: the retiled one.
 __device__ __forceinline__ void tma2(uint32_t d, const CUtensorMap* m, uint64_t* b, int c0, int c1) {
