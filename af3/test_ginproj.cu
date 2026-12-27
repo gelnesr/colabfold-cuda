@@ -322,6 +322,7 @@ void run(const char* tag, int mode) {
     }
   }
 
+  std::vector<double> ref_override;
   // RAW bisection reference: the plain quantized matmul the kernel does with everything off.
   if (RAW) {
     std::vector<double> rr((size_t)64 * 128, 0.0);
@@ -335,7 +336,6 @@ void run(const char* tag, int mode) {
   }
 
   // float64 reference: LayerNorm, then project.
-  std::vector<double> ref_override;
   std::vector<double> ref((size_t)64 * 128, 0.0);
   for (int r = 0; r < 64; ++r) {
     double s = 0, ss = 0;
