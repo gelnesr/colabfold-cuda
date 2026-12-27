@@ -108,7 +108,12 @@ struct LayWG {
   // every shape that ships today this padding costs at most 127 bytes and changes nothing. It was
   // found only because the probe was made to reach GNSLOT > ALIASED deliberately, at C=128, the
   // one shipped shape with the margin to get there.
-  static constexpr int G_O = (B::SMEM + 127) & ~127;
+  // 1024, not 128. Every aliased slot is 1024-aligned for free - XT and TILE are both multiples
+  // of 1024 at every shipped width - so the spill region is the only place a slot can land on a
+  // weaker boundary, and at C=128 it landed on 512 mod 1024 and the kernel died with a misaligned
+  // address. The whole smem block is declared __align__(1024) precisely so the TMA destinations
+  // inherit it; a region carved out of it with a 128-byte round-up quietly opts out of that.
+  static constexpr int G_O = (B::SMEM + 1023) & ~1023;
   // Two barriers a slot (filled / drained), plus rBar for "the ring's bytes are ours again" and
   // xBar for the end-of-row rendezvous before the epilogue overwrites the aliased bytes.
   static constexpr int GBAR_O = G_O + GRES;
@@ -170,6 +175,11 @@ struct LayWG {
   // why the `PT == GSLOT` assert above is load-bearing and not decoration - a pair half that
   // were any other size would leave a slot straddling two tiles, and the TMA would write across
   // a gathered tile that a consumer is still reading its A operand out of.
+  // Checked rather than trusted: both arms of slot() must land on 1024 at every shape.
+  static_assert(!CHECK || B::XT % 1024 == 0, "goutw90_gin: the gathered tile is not 1024-aligned, so the aliased slots are not either");
+  static_assert(!CHECK || B::TILE % 1024 == 0, "goutw90_gin: the tile stride is not 1024-aligned");
+  static_assert(!CHECK || G_O % 1024 == 0, "goutw90_gin: the spill region is not 1024-aligned");
+
   static __device__ __forceinline__ unsigned char* slot(unsigned char* smem, int s) {
     return (GRA && s < ALIASED) ? smem + s * B::TILE + B::XT
                                 : smem + G_O + (s - (GRA ? ALIASED : 0)) * GSLOT;
