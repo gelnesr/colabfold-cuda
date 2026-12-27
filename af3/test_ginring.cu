@@ -45,6 +45,9 @@
 // TU's own common headers, not standalone. Pulling the TU in gives bf16, the tensor-map types
 // and the mbarrier helpers, and costs only compile time - the probe launches none of its kernels.
 #include "src/goutw90_tu.cu"
+// The layout under test. Included here rather than from goutw90.cuh so that a mistake in it
+// cannot reach a kernel that is actually running until the probe says the shapes are right.
+#include "src/goutw90_gin.cuh"
 
 using namespace goutw90;
 
