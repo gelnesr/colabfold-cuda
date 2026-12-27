@@ -133,6 +133,7 @@ __device__ __forceinline__ uint32_t e8x2h(uint32_t h2) {
 #include "goutw90.cuh"
 #include "goutw90_pack.cuh"   // (the transition weight pack: e4m3, k-major)
 #include "goutw90_kern.cuh"   // (goutwTransK: the projection with the transition fused in)
+#include "goutw90_gin.cuh"    // (stage 2: the layout for folding the COLUMN projection in)
 
 namespace goutw90 {
 
