@@ -1,0 +1,315 @@
+// goutw90_gin.cuh - STAGE 2 of the wide fused pairformer block: the layout for folding the COLUMN
+// projection into the wide row projection, so `ginw90::ginw90ManyK` stops being a separate launch.
+//
+// Split out of goutw90.cuh for the same reason goutw90_kern.cuh was: iterating costs a ~40-second
+// rebuild of goutw90_tu.cu instead of every unit that reaches fusedtriangle.cuh. The shipped
+// `LayW` is not touched by this file, so a mistake here cannot reach a working kernel.
+//
+// ---------------------------------------------------------------------------------------------
+// WHY THIS FUSION, AND WHAT IT IS WORTH
+//
+// Measured on Mol-1 with --fp8 --approx, one profiled fold a length, before any of this was
+// written (the ceiling-before-kernel rule):
+//
+//            n=600                                  n=1000
+//   ginw90ManyK<320>  706.40 ms  12.4%  1600     1902.26 ms  12.1%  1600
+//   ginw90ManyK<448>              2.2%   175                  2.1%   175
+//   goutw90K<320>     361.69 ms   6.3%  1600      969.64 ms   6.2%  1600
+//   trunk                      5228.8 ms                   14604.2 ms
+//
+// So the column projection is ~14% of the trunk and the ceiling for removing its launch entirely.
+// The call counts are the structural point: 1600 column calls against 1600 row calls, one to one.
+// Every column projection has a row projection it could ride along with, which is exactly the
+// pairing gout90::FUSE_GIN exploits at C == 128.
+//
+// ---------------------------------------------------------------------------------------------
+// WHY THE OBVIOUS LAYOUT WOULD REPEAT STAGE 1'S MISTAKE
+//
+// The wide row projection already costs 215,280 B at 320 (RG=4, WBUF=1), 215,552 at 384, 215,808
+// at 448 and 216,064 at 512, against a 232,448 B budget. Folding a streamed weight ring into what
+// is left:
+//
+//   320  margin 17,168 -> ONE 16,384 B slot, 784 bytes over
+//   384  margin 16,896 -> ONE slot
+//   448  margin 16,640 -> ONE slot
+//   512  margin 16,384 -> ONE slot, and not one byte spare
+//
+// One slot is a ring the producer can never run ahead of. That is precisely the configuration
+// that cost stage 1 (the fused transition) +12.12% at this width: NSLOT == NBLK == 3 at C=320 is
+// zero groups of lookahead, and no amount of tuning inside the kernel recovers it. Building the
+// naive fold would have reproduced that result three days from now.
+//
+// ---------------------------------------------------------------------------------------------
+// WHAT MAKES IT FIT: THE WHOLE TILE REGION IS DEAD, BUT ONLY AFTER THE COLUMN LOOP
+//
+// An earlier revision of this header aliased the ring onto LayW::PT (the pair half of each tile)
+// and staged the e4m3 A operand in LayW::XT (the gathered half), on the theory that each was dead
+// in a window the other was not. That theory was WRONG and the probe could not catch it, because
+// the probe drives the ring with no tiles in use. Inside goutw90K's `nbi` loop over the CP/128
+// column blocks, `desc(su(st))` is the MMA A operand on EVERY block and `sP` is TMA-loaded at the
+// top and stored at the bottom of EVERY block. Both halves are live for the whole loop. Aliasing
+// either one during it corrupts the row half.
+//
+// WARP's correction (issue 8 #8124062605) is that the TIMING was the bug, not the layout. Defer
+// the first gin weight TMA until outside the `nbi` loop - after the final store's
+// `wait_group.read 0` and the warpgroup sync - and the ENTIRE contiguous `RG * STG * TILE` is
+// dead, both halves, with nothing to interleave around:
+//
+//    C    WD   RG  STG |     DEAD   staging RG*ROWS*CP   left for the ring   slots
+//   128  128    3   2  |  147,456             24,576             122,880       7
+//   256  128    5   1  |  122,880             81,920              40,960       2
+//   256  256    5   1  |  163,840             81,920              81,920       5
+//   256  384    3   1  |  122,880             49,152              73,728       4
+//   256  512    2   1  |   98,304             32,768              65,536       4
+//   320  320    4   1  |  163,840             81,920              81,920       5
+//   384  384    2   1  |   81,920             49,152              32,768       2
+//   512  512    3   1  |  147,456             98,304              49,152       3
+//
+// Every shape affords a two-slot ring out of dead bytes alone, 384 exactly so (WARP predicted
+// "two 16,384 B slots fit" at 384 RG1 from the same arithmetic). Nothing about the ring or the
+// staging is charged to the budget, which is why this closes at every width at the warpgroup
+// count the row kernel already ships - no RG cut, and no C=384 wall.
+//
+// What IS charged to the budget: the streamed H and B vectors and the per-block row means. Those
+// are per OUTPUT column and there are 4C of them, so holding them resident costs 8,192 B at 256
+// rising to 32,768 at 512 - enough to lose C=512 RG=3 on its own. They are read only in the
+// epilogue of the output block being finished, so one block's worth rides with each weight slot:
+// GNSLOT * ((NBLK-1)*128 + 128) * 4, which is 3,072 B at 384 and 4,096 at 512.
+//
+// The gout weights at [W_O, OB_O) are NOT in the dead pool. They persist across tile rows - that
+// is what WRES and WBUF are for - so reusing them would break the next row, and WARP's "keep
+// WRES/BOUS weights intact" is exactly that point.
+//
+// THE PRICE, both named by WARP: a cold ring fill per tile row, since no gin work overlaps the
+// gout tail any more; and a CTA handoff with proxy ordering in both directions, the producer
+// included, with uniform nLoop and dry arrivals at RG > 1.
+//
+// CORRECTNESS NOTE, inherited from stage 1 and not to be rediscovered: the ring overlaps bytes
+// the epilogue writes. The handshake before the epilogue must be a CONSUMERS-ONLY rendezvous,
+// never a full CTA sync, because a full CTA sync deadlocks against a warp-specialised producer
+// that has already left the loop. That exact mistake hung the transition kernel at C == 128
+// (KITE, issue 8 #8120955583), and the shape of it is identical here.
+#pragma once
+
+namespace goutw90 {
+
+// The fused row+column layout. Every field the row half needs comes from B, the shipped LayW, so
+// this cannot drift from the kernel that is actually running; only the gin ring is new.
+//
+// GNSLOT  total ring depth, in 16,384-byte slots.
+// GRA     put the ring in the dead pair tiles (free) instead of in fresh budget (paid).
+// CHECK   false instantiates the layout for its SIZE alone, so a probe may ask whether a shape
+//         fits without the class refusing to exist first - LayWT's convention, same reason.
+template <class OT, int C, int WD, int ROWS, int RG, int STG, int GNSLOT,
+          bool WRES = false, int WBUF = 1, int KSP = 1, bool GRA = true, bool CHECK = true>
+struct LayWG {
+  // WBUF and KSP spelled out rather than defaulted, because LayW's parameter list grew upstream
+  // and a positional argument that still compiles is not the same as one that still means what it
+  // did. CHECK is passed false: this layout does its OWN budget assertion below, over a total the
+  // row half alone does not know about.
+  using B = LayW<OT, C, WD, ROWS, RG, STG, WRES, WBUF, KSP, false>;
+
+  static constexpr int PT    = B::PT;        // 16,384 at every width: one column block, 64 rows, bf16
+  static constexpr int GSLOT = 16384;        // one 128k x 128n e4m3 weight block - width-independent,
+                                             // exactly as LayWT::SLOT is. Width does not widen the
+                                             // ring; it only sends the kernel round it more often.
+  static_assert(PT == GSLOT, "goutw90_gin: the pair tile is no longer one ring slot - "
+                             "the aliasing below assumes ROWS*128*2 == 16,384");
+
+  // ---- the dead-tile pool ---------------------------------------------------------------------
+  //
+  // One pool, not two regions with an interleave: after the column loop the gathered and pair
+  // halves are equally dead, so staging takes the front of it and the ring takes the rest. The
+  // flat `XSTAGE + i * GSLOT` addressing this allows is what lets a slot's phase stay
+  // (g / GNSLOT) & 1 for the lifetime of the kernel, as LayWT's does.
+  static constexpr int DEAD   = RG * STG * B::TILE;      // dead only AFTER the nbi loop - see above
+  static constexpr int XSTAGE = RG * ROWS * B::CP;       // e4m3 A operand, all warpgroups
+  static constexpr int POOL_FREE = DEAD - XSTAGE;
+  static constexpr int MAXSLOT   = POOL_FREE / GSLOT;
+
+  static constexpr int NBLK   = B::CP / 128;             // column blocks - 1 ONLY at C == 128
+  static constexpr int HB_PER = ((NBLK - 1) * 128 + 128) * 4;   // (NBLK-1) H blocks + one B block
+  static constexpr int HB     = GNSLOT * HB_PER;
+  static constexpr int MEANS  = RG * ROWS * NBLK * 4;    // per-row, per-block mean m_b
+
+  // XSTAGE is RG*64*CP with CP a multiple of 128, so it is a multiple of 8,192 and the ring base
+  // inherits the block's 1024 alignment for free. B::SMEM does not - it ends in barrier words and
+  // a 960-byte pad, 165,368 at C=128/RG=3/STG=2, not even 16-byte aligned - so the spill region is
+  // rounded up explicitly. A misaligned cp.async.bulk destination is an immediate
+  // `misaligned address`, and 1024 rather than 16 because that is what the TMA's swizzle wants.
+  static_assert(XSTAGE % 1024 == 0, "goutw90_gin: staging is not 1024-aligned, so the ring base is not either");
+  static constexpr int G_O    = (B::SMEM + 1023) & ~1023;   // streamed H/B
+  static constexpr int M_O    = G_O + HB;                   // row means
+  static constexpr int GBAR_O = M_O + MEANS;
+  static constexpr int SMEM   = GBAR_O + (2 * GNSLOT + 2) * 8;
+  static constexpr int NTHR   = B::NTHR + 128;        // + the TMA producer warpgroup
+
+  static_assert(!CHECK || SMEM <= 232448,
+                "goutw90_gin: this (C, RG, GNSLOT) does not close");
+  // The ring must come out of dead bytes. If it does not fit there the fusion is not free any
+  // more and the shape wants rethinking, not a quiet spill into budget.
+  static_assert(!CHECK || GNSLOT <= MAXSLOT,
+                "goutw90_gin: the ring does not fit in the dead tile pool");
+  // Lookahead is the whole point of the exercise. One slot is a ring the producer can never run
+  // ahead of, which is exactly the configuration that cost stage 1 +12.12% at this width; refuse
+  // to build it by accident.
+  static_assert(!CHECK || GNSLOT >= 2,
+                "goutw90_gin: a one-slot ring has no lookahead - that is the configuration that cost stage 1 +12.12%");
+
+  // The consumer register cap, derived rather than chosen - and derived from the CTA's OWN
+  // register allocation, not from the SM's 65,536.
+  //
+  // setmaxnreg REDISTRIBUTES registers inside the block's allocation; it does not draw on the
+  // SM's spare. Under __launch_bounds__(NTHR, 1) ptxas gives every thread
+  // A = (65536 / NTHR) rounded down to a multiple of 8, so the pool to divide up is NTHR * A,
+  // which is strictly less than 65,536 whenever NTHR does not divide it evenly:
+  //
+  //    RG  NTHR    A   CTA pool    65536-based cap   true cap
+  //     1   256  256     65,536          256            256
+  //     2   384  168     64,512          240            240
+  //     3   512  128     65,536          160            160
+  //     4   640   96     61,440          120            112   <- over by one warpgroup
+  //     5   768   80     61,440           96             88   <- over by one warpgroup
+  //
+  // Measured, not reasoned: at RG=5 with the 65,536-based cap of 96, the probe reported
+  // `reached the register fork: 0x1f, got registers: 0x15` - all five consumers asked, exactly
+  // THREE were served, and the other two parked inside setmaxnreg.inc forever. Three is what the
+  // pool predicts: 61,440 - 5*128*80 - 128*24 = 7,168 free, and each warpgroup's 80 -> 96 step
+  // costs 128*16 = 2,048, so 7,168 / 2,048 = 3. A request the pool cannot serve does not fail,
+  // it blocks, and the CTA hangs with no wrong number anywhere.
+  //
+  // LayWT::MAXNREG has the 65,536 form. It has never been wrong in practice only because the
+  // transition kernel ships at RG=1, where the two agree; stage 2 wants RG=4 and RG=5, where
+  // they do not.
+  static constexpr int NTHR_ALL = (RG + 1) * 128;             // consumers + the TMA producer
+  static constexpr int ALLOC    = (65536 / NTHR_ALL) / 8 * 8; // ptxas's per-thread allocation
+  static constexpr int POOL     = NTHR_ALL * ALLOC;           // what setmaxnreg has to divide up
+  static constexpr int MAXNREG_RAW = (POOL - 128 * 24) / (RG * 128) / 8 * 8;
+  static constexpr int MAXNREG = MAXNREG_RAW > 256 ? 256 : MAXNREG_RAW;
+  static constexpr bool PROD = (RG * 128 * MAXNREG + 128 * 24) <= POOL;
+  static_assert(!CHECK || MAXNREG >= ALLOC,
+                "goutw90_gin: setmaxnreg.inc below the launch allocation is not an increase");
+
+  // Reported, not used, so a probe can print what a shape would actually get.
+  static constexpr int NSLOT = GNSLOT;
+  static constexpr int SLOT  = GSLOT;
+
+  // Warpgroup wg's e4m3 staging: ROWS x CP of LayerNormed, packed, swizzled pair rows.
+  static __device__ __forceinline__ unsigned char* stage(unsigned char* smem, int wg) {
+    return smem + wg * ROWS * B::CP;
+  }
+  // Ring slot i: one 128k x 128n e4m3 weight block, flat stride, all inside the dead pool.
+  static __device__ __forceinline__ unsigned char* slot(unsigned char* smem, int i) {
+    return smem + XSTAGE + i * GSLOT;
+  }
+  // The H and B columns that ride with slot i: (NBLK-1) blocks of H then one of B, 128 floats each.
+  static __device__ __forceinline__ float* hb(unsigned char* smem, int i) {
+    return (float*)(smem + G_O + i * HB_PER);
+  }
+  // Row means, [wg*ROWS + r] * NBLK + b.
+  static __device__ __forceinline__ float* means(unsigned char* smem) {
+    return (float*)(smem + M_O);
+  }
+};
+
+
+// Barrier helpers, local to this header on purpose. The goutw90 kernels reach for the ones that
+// happen to be visible at their instantiation point, which works only because nvcc defers lookup
+// inside kernel templates; a member function of a class template does not get that latitude, and
+// the first build of this file failed on exactly that. Spelling the three instructions out here
+// costs nothing and makes the header includable at any point in the TU.
+__device__ __forceinline__ void gbInit(uint64_t* b, uint32_t n) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"((uint32_t)__cvta_generic_to_shared(b)), "r"(n) : "memory");
+}
+// NOTE the name. This ARRIVES as well as declaring the byte count: `mbarrier.arrive.expect_tx`,
+// not a bare `mbarrier.expect_tx`. A full barrier is initialised with an arrival count of 1, and
+// that one arrival is this instruction - the TMA completion supplies the transaction bytes but
+// arrives for nobody. Using the bare form left every `full[s]` one arrival short and the probe
+// hung on its first case, with the producer happily issuing copies into a ring no consumer could
+// ever see completed. th16::barExpect and atomatt90::barExpect are both the arriving form; the
+// name they carry is what made it easy to get wrong.
+__device__ __forceinline__ void gbArriveExpect(uint64_t* b, uint32_t bytes) {
+  asm volatile("{\n.reg .b64 st;\nmbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n" ::"r"(
+                   (uint32_t)__cvta_generic_to_shared(b)), "r"(bytes) : "memory");
+}
+// The predicate-loop form, not a `bra` to a fixed label: two inlined copies in one function would
+// define the same label twice.
+__device__ __forceinline__ void gbWait(uint64_t* b, uint32_t phase) {
+  uint32_t ok = 0;
+  while (!ok)
+    asm volatile("{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+                 : "=r"(ok) : "r"((uint32_t)__cvta_generic_to_shared(b)), "r"(phase) : "memory");
+}
+__device__ __forceinline__ void gbArrive(uint64_t* b) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"((uint32_t)__cvta_generic_to_shared(b)) : "memory");
+}
+
+// ---------------------------------------------------------------------------------------------
+// GinRing - the ring's barriers, and the producer skeleton that drives them.
+//
+// This is goutwTransK's producer, lifted out so stage 2 does not re-derive a topology that took
+// three reviews to get right (KITE #8120955583 on the hang, BIO-RAT #8095118115 on the barSync
+// that must precede the elected arrival, WARP #8094804572 on the reverse WAR edge). The shape it
+// encodes, verbatim from the transition:
+//
+//   * `gt` is MONOTONIC ACROSS TILE ROWS. Slot = gt % NSLOT, phase = (gt / NSLOT) & 1, never
+//     reset. That is what removes the per-row re-arm, and it is exact for any tile count.
+//   * A slot is refilled only after EVERY consumer has arrived on its empty barrier, so eBar is
+//     initialised to RG arrivals and the producer waits on phase ((u - 1) & 1).
+//   * Under aliasing the ring IS the consumers' pair tiles, so two extra edges are needed:
+//     rBar  - the producer may not touch the ring until the previous row's epilogue has written
+//             every pair tile back (forward WAR), and
+//     xBar  - no consumer may load its NEXT pair tile until every consumer has finished draining
+//             this row's ring (reverse WAR). The ring spans RG*STG tiles, i.e. every warpgroup's
+//             pair half, so this is not warpgroup-local and cannot be a barSync.
+//   * The handshake before the epilogue is a CONSUMERS-ONLY rendezvous. A full CTA __syncthreads
+//     deadlocks against a warp-specialised producer that has already returned - that is exactly
+//     what hung the transition at C == 128.
+//
+// A consumer never calls into the producer path and vice versa; every barrier below has its
+// arrival sites and its wait sites gated by the SAME condition, which is the invariant to check
+// when this is next changed.
+template <class L>
+struct GinRing {
+  static constexpr int NSLOT = L::NSLOT;
+  uint64_t *full, *empty, *rBar, *xBar;
+
+  __device__ __forceinline__ explicit GinRing(unsigned char* smem)
+      : full(reinterpret_cast<uint64_t*>(smem + L::GBAR_O)),
+        empty(full + NSLOT), rBar(empty + NSLOT), xBar(rBar + 1) {}
+
+  // tid == 0 only, before the __syncthreads that publishes the init.
+  __device__ __forceinline__ void init(int RG) const {
+#pragma unroll
+    for (int s = 0; s < NSLOT; ++s) gbInit(full + s, 1);     // one TMA completes it
+#pragma unroll
+    for (int s = 0; s < NSLOT; ++s) gbInit(empty + s, RG);   // one arrival per consumer
+    gbInit(rBar, RG);
+    gbInit(xBar, RG);
+  }
+};
+
+// The producer loop. `fill(dst, t)` issues the TMAs for tile `t` of a row into `dst`; it must
+// deposit exactly L::SLOT bytes, which is what barExpect is told. `nRow` is the number of tile
+// rows THIS CTA runs - warpgroup 0's nIter, because it has the smallest `first` and therefore the
+// largest count, and every consumer marches to it (the dry tail).
+//
+// Call from the elected lane of the producer warpgroup only.
+template <class L, class F>
+__device__ __forceinline__ void ginProduce(unsigned char* smem, const GinRing<L>& r, int nRow,
+                                           int nTile, F&& fill) {
+  constexpr int NSLOT = L::NSLOT;
+  long long gt = 0;
+  uint32_t rph = 0;
+  for (int k = 0; k < nRow; ++k) {
+    gbWait(r.rBar, rph & 1); ++rph;            // the ring's bytes are ours again
+    for (int t = 0; t < nTile; ++t, ++gt) {
+      const int s = (int)(gt % NSLOT), u = (int)(gt / NSLOT);
+      if (u) gbWait(r.empty + s, (uint32_t)((u - 1) & 1));   // drained by every consumer
+      gbArriveExpect(r.full + s, L::SLOT);
+      fill(L::slot(smem, s), r.full + s, t);
+    }
+  }
+}
+
+}  // namespace goutw90
