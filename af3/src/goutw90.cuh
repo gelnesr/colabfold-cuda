@@ -194,6 +194,10 @@ struct Params {
   // may arm the column consumer; `tr` armed both, which paid for 800 plane writes nobody read and
   // left the latch set after the consumer had cleared it.
   bool rowPass = false;
+  // GIN: the gin LayerNorm's per-channel gain, C floats. It rides on the A operand rather than on
+  // the weight, which is where the shipped ginw90ManyK already puts it, so the streamed QKVG
+  // weight stays exactly the one the unfused path uses and no weight preparation has to change.
+  const float* gg = nullptr;
 };
 
 // Defined in goutw90_tu.cu, as gout90's tu_launchGout is: the kernel lives in its own translation
@@ -201,6 +205,10 @@ struct Params {
 bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stream);
 
 }  // namespace goutw90
+
+// AFTER the namespace block above, not up with the other includes: LayWG composes LayW, so the
+// layout it derives from has to be a complete type by the time this is read.
+#include "goutw90_gin.cuh"  // LayWG: the fused gin phase's layout, barriers and weight ring
 
 #if defined(LF_GOUTW90_TU)       // (goutw90_tu.cu alone: cf-af3's main unit and the training programs do not compile the kernel)
 namespace goutw90 {
@@ -284,8 +292,8 @@ template <class OT, int KLO, bool SD0, bool HALF, int BK0> struct Seg<OT, KLO, K
 // on the MMA chain and the order the residual is added - so correctness is settled first and the
 // double buffering gout90K carries is put back afterwards, measured.
 template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1,
-          bool BOUS = false, bool NDIV = false, bool STATS = false>
-__global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ Params p) {
+          bool BOUS = false, bool NDIV = false, bool STATS = false, bool GIN = false, int GNSLOT = 4>
+__global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
   using L = LayW<OT, C, WD, ROWS, RG, STG, WRES, WBUF, KSP>;
@@ -356,6 +364,11 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
     // sums span all C channels by the time the nbi loop ends.
     float gs0 = 0.f, gq0 = 0.f, gs1 = 0.f, gq1 = 0.f;
     (void)gs0; (void)gq0; (void)gs1; (void)gq1;
+    // GIN: the last column block's packed e4m3 rows, held across the rendezvous that has to
+    // happen before they may be written -- their destination is inside the tile pool this loop
+    // is still reading. 16 nbb x 2 rows x 2 bytes = 16 u32 a thread (WARP, issue 8 #8124573341).
+    uint16_t ghold[GIN ? 32 : 1];
+    (void)ghold;
 #pragma unroll 1
     for (int nbi = 0; nbi < L::NBLK; ++nbi) {
       const int nb = (BOUS && (k & 1)) ? (L::NBLK - 1 - nbi) : nbi;
@@ -550,6 +563,116 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
         asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       }
       barSync(1 + wg);
+
+      // ---- GIN phase A -----------------------------------------------------------------------
+      // Centre this column block's output rows and stage them as the gin MMA's e4m3 A operand.
+      //
+      // Read from sP, NOT from acc. sP holds exactly the rounded bf16 that was just stored, and
+      // that is what the unfused ginw90ManyK reads back from global and LayerNorms. Packing from
+      // the f32 accumulator would normalize values half an ulp better than the separate kernel
+      // ever sees, and the two paths would then disagree on every element for no stated reason.
+      // The epilogue's STATS moments take the same care for the same reason.
+      if constexpr (GIN) if (live) {
+        using LG = LayWG<OT, C, WD, ROWS, RG, STG, GNSLOT, WRES, WBUF, KSP>;
+        // The live width of this block. On a padded tail, columns 64..127 came from TMA zero fill
+        // and are not channels; dividing by 128 there would pull the mean towards zero.
+        const int lw = (C - nb * 128) < 128 ? (C - nb * 128) : 128;
+        const float* gam = p.gg + nb * 128;
+#define GIN_AT(nbb) (reinterpret_cast<const uint32_t*>(                                            \
+            sP + ((nbb) >> 3) * 8192 + swz(rl, (uint32_t)(((nbb) & 7) * 16)) + 4 * q))
+
+        // Pass 1: this block's row sums. The four lanes sharing a g hold the row's 128 columns,
+        // so one butterfly over q (xor 1 and 2) makes each sum whole -- the same reduction the
+        // STATS block above uses, for the same reason.
+        float b0s = 0.f, b1s = 0.f;
+#pragma unroll
+        for (int nbb = 0; nbb < 16; ++nbb) {
+          if (otail && nbb >= 8) continue;
+          const uint32_t* rp = GIN_AT(nbb);
+          const uint32_t x0 = *rp, x1 = *(rp + 8 * 128 / 4);
+          b0s += bflo(x0) + bfhi(x0);
+          b1s += bflo(x1) + bfhi(x1);
+        }
+#pragma unroll
+        for (int o = 1; o <= 2; o <<= 1) {
+          b0s += __shfl_xor_sync(0xffffffffu, b0s, o);
+          b1s += __shfl_xor_sync(0xffffffffu, b1s, o);
+        }
+        const float m0 = b0s / (float)lw, m1 = b1s / (float)lw;
+
+        // Pass 2: the per-block, per-row scale. A power of two, so dividing by it here and
+        // multiplying back in the drain is an exponent shift and exactly reversible -- the scale
+        // buys RANGE, not precision, because e4m3 has an exponent field. A flat block gives
+        // mx == 0; its scale is 1 and its packed rows are zeros, and the block still reaches the
+        // answer through m_b H_b in the epilogue. That is KITE's cancellation case.
+        float x0m = 0.f, x1m = 0.f;
+#pragma unroll
+        for (int nbb = 0; nbb < 16; ++nbb) {
+          if (otail && nbb >= 8) continue;
+          const uint32_t* rp = GIN_AT(nbb);
+          const uint32_t x0 = *rp, x1 = *(rp + 8 * 128 / 4);
+          const float g0 = gam[8 * nbb + 2 * q], g1 = gam[8 * nbb + 2 * q + 1];
+          x0m = fmaxf(x0m, fmaxf(fabsf((bflo(x0) - m0) * g0), fabsf((bfhi(x0) - m0) * g1)));
+          x1m = fmaxf(x1m, fmaxf(fabsf((bflo(x1) - m1) * g0), fabsf((bfhi(x1) - m1) * g1)));
+        }
+#pragma unroll
+        for (int o = 1; o <= 2; o <<= 1) {
+          x0m = fmaxf(x0m, __shfl_xor_sync(0xffffffffu, x0m, o));
+          x1m = fmaxf(x1m, __shfl_xor_sync(0xffffffffu, x1m, o));
+        }
+        const float sc0 = (x0m > 0.f) ? exp2f(ceilf(log2f(x0m * (1.f / 448.f)))) : 1.f;
+        const float sc1 = (x1m > 0.f) ? exp2f(ceilf(log2f(x1m * (1.f / 448.f)))) : 1.f;
+        const float i0 = 1.f / sc0, i1 = 1.f / sc1;
+
+        // The block processed LAST is the one whose packed rows go to the dead pool, and under
+        // BOUS that is block 0 on an odd tile rather than block NBLK-1. Every other block takes a
+        // slot in the A region, closing the gap the last one leaves.
+        const int lastNb = (BOUS && (k & 1)) ? 0 : L::NBLK - 1;
+        const bool isLast = nb == lastNb;
+        const int aslot = nb > lastNb ? nb - 1 : nb;
+
+        // Pack. Two adjacent columns a lane owns become two adjacent bytes: swz128 XORs the byte
+        // offset with a multiple of 16, which leaves the low four bits alone, so an even column
+        // and the one above it stay a 2-byte aligned pair.
+        //
+        // The last block cannot be stored here. Its destination is the dead tile pool, which is
+        // the tiles -- including the sP this loop is still reading. So it is packed to registers
+        // (16 nbb x 2 rows x 2 bytes = 16 u32 a thread, which is WARP's count in #8124573341) and
+        // written only after a CTA-wide rendezvous below. Every other block's destination is the
+        // A region, which overlaps nothing live, so it is stored immediately.
+        uint8_t* astg = LG::aStage(smem, wg) + aslot * ROWS * 128;
+#pragma unroll
+        for (int nbb = 0; nbb < 16; ++nbb) {
+          uint32_t w0 = 0, w1 = 0;
+          if (!(otail && nbb >= 8)) {
+            const uint32_t* rp = GIN_AT(nbb);
+            const uint32_t x0 = *rp, x1 = *(rp + 8 * 128 / 4);
+            const float g0 = gam[8 * nbb + 2 * q], g1 = gam[8 * nbb + 2 * q + 1];
+            w0 = ginw90::cvt_e4x2((bflo(x0) - m0) * g0 * i0, (bfhi(x0) - m0) * g1 * i0);
+            w1 = ginw90::cvt_e4x2((bflo(x1) - m1) * g0 * i1, (bfhi(x1) - m1) * g1 * i1);
+          }
+          if (isLast) {
+            ghold[2 * nbb] = (uint16_t)w0;
+            ghold[2 * nbb + 1] = (uint16_t)w1;
+          } else {
+            *reinterpret_cast<uint16_t*>(astg + ginw90::swz128(rl, (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w0;
+            *reinterpret_cast<uint16_t*>(astg + ginw90::swz128(rl + 8, (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w1;
+          }
+        }
+#undef GIN_AT
+
+        // Means and scales go to shared memory rather than to registers. They are indexed by nb,
+        // which BOUS makes a runtime value, and a register array under a runtime index is local
+        // memory, not registers -- the one place where holding them per thread would quietly cost
+        // a spill per block instead of saving a store.
+        if (q == 0) {
+          const int ix0 = (wg * ROWS + (int)rl) * L::NBLK + nb, ix1 = ix0 + 8 * L::NBLK;
+          float* mm = LG::means(smem);
+          mm[ix0] = m0;  mm[ix1] = m1;
+          float* ss = LG::scales(smem);
+          ss[ix0] = sc0; ss[ix1] = sc1;
+        }
+      }
     }
     // The four lanes of a row hold quarters of its channels; one butterfly over 2 lanes makes the
     // sums whole. `live` matters: with WSHARE a dry warpgroup still runs every barrier with t = 0,

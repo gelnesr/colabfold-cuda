@@ -209,6 +209,11 @@ struct LayWG {
   static constexpr int HB_PER = (NBLK + 1) * 128 * 4;
   static constexpr int HB     = GNSLOT * HB_PER;
   static constexpr int MEANS  = RG * ROWS * NBLK * 4;           // per-row, per-block mean m_b
+  // ... and the per-row, per-block power-of-two scale that the drain multiplies back in. These
+  // live in shared memory rather than in registers for one specific reason: they are indexed by
+  // the column block, which BOUS makes a RUNTIME value, and a register array under a runtime
+  // index is local memory. Holding them per thread would buy a spill per block, not save a store.
+  static constexpr int SCALES = RG * ROWS * NBLK * 4;
 
   // B::SMEM ends in barrier words and a 960-byte pad - 165,368 at C=128/RG=3/STG=2, not even
   // 16-byte aligned - so everything after it is rounded up explicitly. 1024 rather than the 16 a
@@ -217,7 +222,8 @@ struct LayWG {
   static constexpr int A_O    = (B::SMEM + 1023) & ~1023;
   static constexpr int G_O    = A_O + ASZ;                      // streamed H/B
   static constexpr int M_O    = G_O + HB;
-  static constexpr int GBAR_O = M_O + MEANS;
+  static constexpr int S_O    = M_O + MEANS;
+  static constexpr int GBAR_O = S_O + SCALES;
   static constexpr int SMEM   = GBAR_O + (2 * GNSLOT + 2) * 8;
   static constexpr int NTHR   = B::NTHR + 128;        // + the TMA producer warpgroup
 
@@ -290,6 +296,10 @@ struct LayWG {
   // Row means, [wg*ROWS + r] * NBLK + b.
   static __device__ __forceinline__ float* means(unsigned char* smem) {
     return (float*)(smem + M_O);
+  }
+  // Row scales, same indexing as means: [wg*ROWS + r] * NBLK + b.
+  static __device__ __forceinline__ float* scales(unsigned char* smem) {
+    return (float*)(smem + S_O);
   }
 };
 
