@@ -213,6 +213,77 @@ static int exactE8(int n, int sms, int tr) {
   return bad ? 1 : 0;
 }
 
+// WARP's asymmetric placement case (issue 8 #8126353394).
+//
+// exactE8 structurally CANNOT catch a transposed store. Its own reference transposes when
+// tr is set -- `rt = (r % n) * n + r / n`, commented "tr stores source row (i, j) at pair
+// (j, i)" -- so reference and kernel agree by construction and it prints EXACT whichever of
+// the two places the data landed in. Eight exact tr=1 cases say the addressing is
+// self-consistent. They do not say it is the layout the trunk wants, and I read them as if
+// they did.
+//
+// This asks the absolute question instead. One nonzero input channel at (i=1, j=65),
+// identity weights, zero residual, zero output bias: exactly one output element can be
+// nonzero and the only question is WHERE. The real writer puts GridRow and GridCol both at
+// i*n + j -- it addresses row*ors + pos*ops, and on GridCol trOutWhole swaps the strides so
+// the direction swap cancels (WARP, #8126607461) -- so i*n + j is the contract, for both.
+//
+// j = 65 deliberately: i != j, and 65 is in the SECOND 64-wide tile, so a swap displaces the
+// value both between tiles and within one. A symmetric or first-tile probe would miss it.
+template <int C, int WD, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1>
+static int placementE8(int n, int sms, int tr) {
+  static_assert(C == WD, "identity weights need a square projection");
+  const int I = 1, J = 65, K = 3;
+  if (n <= J) { printf("placement C=%-4d skipped (n=%d <= j=%d)\n", C, n, J); return 0; }
+  const size_t rows = (size_t)n * n;
+  std::vector<__nv_fp8_e4m3> hx(rows * WD, __nv_fp8_e4m3(0.f));
+  hx[((size_t)I * n + J) * WD + K] = __nv_fp8_e4m3(1.f);
+  std::vector<__nv_fp8_e4m3> hw((size_t)C * WD, __nv_fp8_e4m3(0.f));
+  for (int c = 0; c < C; ++c) hw[(size_t)c * WD + c] = __nv_fp8_e4m3(1.f);
+  std::vector<__nv_bfloat16> hp(rows * C, __float2bfloat16(0.f));
+  std::vector<float> hob(C, 0.f);
+  __nv_fp8_e4m3 *x, *w; float* ob; __nv_bfloat16* pr;
+  cudaMalloc(&x, hx.size()); cudaMalloc(&w, hw.size()); cudaMalloc(&ob, C * 4); cudaMalloc(&pr, hp.size() * 2);
+  cudaMemcpy(x, hx.data(), hx.size(), cudaMemcpyHostToDevice);
+  cudaMemcpy(w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+  cudaMemcpy(ob, hob.data(), C * 4, cudaMemcpyHostToDevice);
+  cudaMemcpy(pr, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice);
+  using L = goutw90::LayW<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF, KSP>;
+  goutw90::Params p{};
+  p.mx = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x, {(uint64_t)WD, rows, 1}, {(uint64_t)WD, rows * WD}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mp = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pr, {(uint64_t)C, (uint64_t)n, (uint64_t)n}, {(uint64_t)C * 2, (uint64_t)n * C * 2},
+                         tr ? std::array<uint32_t,3>{64,1,64} : std::array<uint32_t,3>{64,64,1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mw = lf_tu::makeMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w, {(uint64_t)WD, (uint64_t)C, 1}, {(uint64_t)WD, (uint64_t)C * WD}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.ob = ob; p.n = n; p.a0 = 0; p.tilesRow = (n + 63) / 64; p.tiles = n * p.tilesRow; p.tr = (bool)tr;
+  static bool at = false;
+  lf_tu::setSmemOnce((goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF, KSP, false, false>), at, (size_t)L::SMEM, "goutw90K<e4m3>");
+  goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, STG, WRES, WBUF, KSP, false, false><<<(unsigned)std::min((p.tiles + RG - 1) / RG, sms), L::NTHR, L::SMEM, cudaStreamPerThread>>>(p);
+  cudaStreamSynchronize(cudaStreamPerThread);
+  if (cudaError_t e = cudaGetLastError()) { printf("placement C=%-4d tr=%d CUDA %s\n", C, tr, cudaGetErrorString(e)); cudaFree(x); cudaFree(w); cudaFree(ob); cudaFree(pr); return 1; }
+  std::vector<__nv_bfloat16> got(hp.size());
+  cudaMemcpy(got.data(), pr, hp.size() * 2, cudaMemcpyDeviceToHost);
+  size_t nz = 0, atR = 0; int atC = 0; float atV = 0;
+  for (size_t r = 0; r < rows; ++r) for (int c = 0; c < C; ++c) {
+    const float v = __bfloat162float(got[r * (size_t)C + c]);
+    if (v != 0.f) { if (!nz) { atR = r; atC = c; atV = v; } ++nz; }
+  }
+  const size_t want = (size_t)I * n + J, swapped = (size_t)J * n + I;
+  const char* where = nz == 0 ? "NOTHING WRITTEN"
+                    : atR == want ? "at (i,j) -- the contract"
+                    : atR == swapped ? "at (j,i) -- DISPLACED by a transpose"
+                    : "at neither (i,j) nor (j,i)";
+  printf("placement C=%-4d tr=%d  nonzeros %zu  first (%zu,%d)=%+.0f  i*n+j=%zu  %s\n",
+         C, tr, nz, atR, atC, atV, want, where);
+  int fail = 0;
+  // tr=0 is the shipped row producer: it must satisfy the contract exactly, one element, right place.
+  if (!tr && (nz != 1 || atR != want || atC != K || atV != 1.f)) { printf("   <-- BUG: the shipped row store moved\n"); fail = 1; }
+  // tr=1 is not used by the trunk today, so a displacement is a FINDING, not a failure: it is the
+  // precise reason flipping gp.tr alone cannot be the fusion's route.
+  if (tr && nz && atR == swapped) printf("   (expected: flipping the pair box alone transposes the store, so the writer's strides must move with it)\n");
+  cudaFree(x); cudaFree(w); cudaFree(ob); cudaFree(pr);
+  return fail;
+}
+
 int main(int argc, char** argv) {
   int dev, sms, bad = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
   const int n = argc > 1 ? atoi(argv[1]) : 128;
@@ -290,6 +361,13 @@ int main(int argc, char** argv) {
   bad += exactE8<384, 384, 2, 1, true >(n, sms, 1);
   bad += exactE8<320, 320, 4, 1, false, 1>(n + 64, sms, 1);   // and with a dry trailing warpgroup
   bad += exactE8<448, 448, 3, 1, false, 1>(n + 64, sms, 1);
+
+  // WARP's asymmetric placement case (#8126353394): where does ONE value actually land?
+  // The eight cases above cannot answer that -- exactE8's reference transposes with the kernel.
+  printf("\n-- absolute placement: one nonzero at (i=1, j=65), identity W, zero residual --\n");
+  for (int tr = 0; tr < 2; ++tr) bad += placementE8<320, 320, 4, 1, false, 1>(n, sms, tr);
+  for (int tr = 0; tr < 2; ++tr) bad += placementE8<448, 448, 3, 1, false, 1>(n, sms, tr);
+  for (int tr = 0; tr < 2; ++tr) bad += placementE8<256, 256, 3, 1>(n, sms, tr);
 
   printf("\n-- split ring: one slab a stage, a barrier each (WBUF == KSP) --\n");
   bad += exactE8<256, 256, 3, 1, false, 2, 2>(n, sms, 0);
