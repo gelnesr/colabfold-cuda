@@ -110,29 +110,30 @@ struct LayWT {
   static constexpr int SMEM = BAR_O + (RG * STG + 1 + 2 * NSLOT + 2 + (WRES ? 0 : RG)) * 8 + 1024;
   // GENIE 2026-12-26: one extra warpgroup that computes NOTHING. It owns the transition weight
   // ring's TMA issue, exactly as transIn90SRK's does (BIO-RAT #8094455598, WARP #8094512951):
-  // 24 registers for it, 240 for each of the RG math warpgroups, so RG*128*240 + 128*24 =
-  // 64,512 <= 65,536 at RG == 2. The MATH warp count is unchanged - this is not an occupancy
-  // play. It takes the issue work, its integer divides and its tensormap addressing out of the
-  // consumers' register footprint and off their critical path, which is what separated the two
-  // kernels at 34.9% against 53.6-63.1% of FP8 peak. It costs no shared memory: the producer
-  // owns no pair tile and no gathered tile, so RG, and every budget line above, is untouched.
-  // Whether the producer is AFFORDABLE, which is not the same as whether it is wanted. The CTA
-  // register pool is 65,536. A producer costs 128 threads at 24, and every math thread then wants
-  // 240:  RG*128*240 + 128*24  =  64,512 at RG == 2, but 95,232 at RG == 3, which does not exist.
-  // Forcing it anyway would drive the C == 128 consumers from their present 168 registers down to
-  // 160 - and C == 128 at RG == 3 is the width this fusion already WINS at (-9.6% at n=800). So
-  // the producer is taken only where it is free, and the widths that cannot have it are untouched.
-  // At RG == 2 the consumers are already over (REG 255, 28 bytes spilled both ways), so 240 with
-  // the issue work removed is the trade on offer. At RG == 1 the limit is the architectural 255 a
-  // thread, not the pool - 128*256 + 128*24 = 35,840 of 65,536 - so the producer costs those
-  // consumers nothing and they keep the maximum. Hence MAXNREG is derived: 240 at RG == 2, which
-  // leaves that width exactly as it was, and 256 at RG == 1.
+  // 24 registers for it and the rest for the math warpgroups. The MATH warp count is unchanged -
+  // this is not an occupancy play. It takes the issue work, its integer divides and its tensormap
+  // addressing out of the consumers' register footprint and off their critical path, which is
+  // what separated the two kernels at 34.9% against 53.6-63.1% of FP8 peak. It costs no shared
+  // memory: the producer owns no pair tile and no gathered tile, so RG, and every budget line
+  // above, is untouched.
+  //
+  // What the split costs the consumers. The CTA register pool is 65,536. The producer takes 128
+  // threads at 24 and the rest divides evenly among the RG*128 consumers, capped at the
+  // architectural 255 a thread (256 is the immediate that asks for it). That is 256 at RG == 1,
+  // 240 at RG == 2, 160 at RG == 3 and 120 at RG == 4, and it closes at every one of them.
+  //
+  // The producer is NOT optional. 9b0fd897 moved the weight TMAs out of the consumers and into it,
+  // deleting the consumer-side issue, but gated it to RG <= 2 on the arithmetic "RG*128*240 +
+  // 128*24 = 95,232 at RG == 3" - which holds 240 fixed instead of deriving it. The result was a
+  // configuration with no tBar issuer and consumers waiting on tBar: C == 128 hangs outright
+  // (KITE, issue 8 #8120955583). Derive the cap and the gate disappears.
+  //
   // Measured at 320 (RG == 1): the producer moved the frame 528 -> 416 B and spill loads
   // 1008 -> 1220. It does not pay there yet - acc[NBLK][64] is 192 registers live across the
   // hidden loop at that width - and is kept only so the wiring exists if that changes.
   static constexpr int MAXNREG_RAW = (65536 - 128 * 24) / (RG * 128) / 8 * 8;
   static constexpr int MAXNREG = MAXNREG_RAW > 256 ? 256 : MAXNREG_RAW;
-  static constexpr bool PROD = (RG <= 2) && ((RG * 128 * MAXNREG + 128 * 24) <= 65536);
+  static constexpr bool PROD = (RG * 128 * MAXNREG + 128 * 24) <= 65536;
   static constexpr int NPROD = PROD ? 128 : 0;
   static constexpr int NTHR = RG * 128 + NPROD;
   // The LayerNormed rows, e4m3, one warpgroup's 64 x C. They overlay that warpgroup's gathered
@@ -311,8 +312,11 @@ __global__ void __launch_bounds__(LayWT<OT, C, WD, ROWS, RG, STG, NSLOT, true, W
   }
   // A literal per case: setmaxnreg takes an immediate operand.
   if constexpr (L::PROD) {
-    if constexpr (L::MAXNREG >= 256) asm volatile("setmaxnreg.inc.sync.aligned.u32 256;\n" ::: "memory");
-    else                             asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
+    if      constexpr (L::MAXNREG >= 256) asm volatile("setmaxnreg.inc.sync.aligned.u32 256;\n" ::: "memory");
+    else if constexpr (L::MAXNREG == 240) asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
+    else if constexpr (L::MAXNREG == 160) asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+    else if constexpr (L::MAXNREG == 120) asm volatile("setmaxnreg.inc.sync.aligned.u32 120;\n" ::: "memory");
+    else static_assert(L::MAXNREG != L::MAXNREG, "LayWT: no setmaxnreg literal for this RG");
   }
 
   if constexpr (WRES) barWait(wBar, 0);
