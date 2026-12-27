@@ -60,8 +60,13 @@ strideK(const __nv_bfloat16* __restrict__ src, int n, int tilesRow, int tiles, i
 #pragma unroll 4
       for (int u = tid; u < 64 * per; u += 256) {
         const int r = u / per, c = u - r * per;
-        const size_t elem = RETILED ? (size_t)(b0 + r) * n + ar
-                                    : (size_t)ar * n + b0 + r;
+        // The last tile of a row is partial: tilesRow*64 overruns n whenever n is not a multiple
+        // of 64, which is every length here. The real kernel masks those rows; this one clamps
+        // them, which keeps both arms in bounds and keeps the access PATTERN -- consecutive
+        // against n apart -- which is the only thing being measured.
+        const int rr = (b0 + r) < n ? (b0 + r) : n - 1;
+        const size_t elem = RETILED ? (size_t)rr * n + ar
+                                    : (size_t)ar * n + rr;
         const uint4 v = __ldg(reinterpret_cast<const uint4*>(src + elem * WD) + c);
         acc += (float)(v.x + v.y + v.z + v.w);
       }
