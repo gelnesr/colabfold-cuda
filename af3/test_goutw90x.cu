@@ -625,6 +625,15 @@ int main(int argc, char** argv) {
   bad += exactTrans<256, 256, 2, 1, 3>(64, 8, 1);
   bad += exactTrans<256, 256, 2, 1, 4, true, true>(64, 8, 0);
   bad += exactTrans<256, 256, 2, 1, 4, true, true>(64, 8, 1);
+  // WARP 8120904507: the two 320 cases above both run n=64 on the full SM count, so every CTA
+  // takes exactly one tile and no CTA ever re-enters. That leaves persistent reuse and the
+  // partial-tile edge untested at the ONE width where the producer warpgroup holds all three
+  // slots. sms=8 forces nIter > 1 at 320; n=65 puts a single row in a partial tile. Both are
+  // cheap, and either failing locates the bug in the kernel before any fold-level bisect.
+  bad += exactTrans<320, 320, 1, 1, 3, false>(64, 8, 0);
+  bad += exactTrans<320, 320, 1, 1, 3, false>(64, 8, 1);
+  bad += exactTrans<320, 320, 1, 1, 3, false>(65, sms, 0);
+  bad += exactTrans<320, 320, 1, 1, 3, false>(65, 8, 1);
   printf("\n-- transpose consistency (no host reference involved) --\n");
   bad += transposeConsistent<half, 128, 128, 3, 2>(n, sms);
   bad += transposeConsistent<half, 256, 256, 2, 1>(n, sms);
