@@ -18,6 +18,37 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 
 namespace fl90 {
 
+// (#1213) Fill the 4x4 kernels' item-index reciprocals. Every quantity here is derived from the
+// same inputs the kernel derives it from (p.n, p.rows, p.heads and the grid it is launched with),
+// so host and device cannot disagree. The domain test is WARP's: the identity needs
+// d * (x + 1) <= 0xffffffff. A violation is a hard stop, never a silently wrong item index.
+inline void fl90FillItemDiv4x4(Params& p, int G, int itemsMax = 0) {
+  auto rcp = [](long long d) -> uint32_t { return d > 0 ? (uint32_t)(0xffffffffu / (uint32_t)d) : 0u; };
+  auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
+  const int qt1 = (p.n + 64 - 1) / 64, rg4 = (p.rows + 3) / 4, rg8 = rg4 >> 1;
+  const int qtp = (qt1 + 3) / 4, nQuad = qt1 - 3 * qtp, nTrip = qtp - nQuad;
+  const int perSg0 = 2 * ((qt1 - 2) >> 2) + 1;
+  const int perSg1 = 2 * (((qt1 - 5) >> 2) + 1) + 1;
+  p.ivG = rcp(G); p.ivQtp = rcp(qtp); p.ivHeads = rcp(p.heads);
+  p.ivRg4 = rcp(rg4); p.ivRg8 = rcp(rg8); p.ivHq = rcp((long long)rg4 * qtp);
+  p.ivNQuad = rcp(nQuad); p.ivNTrip = rcp(nTrip);
+  p.ivPerSg0 = rcp(perSg0); p.ivPerSg1 = rcp(perSg1);
+  p.rot4x4 = (uint8_t)((nTrip == 0 || qtp <= 0 || gcdInt(G, qtp) == 1) ? 0
+                     : (gcdInt(G + 1, qtp) == 1) ? 1
+                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5);
+  const long long xItem = (long long)std::max({p.items, itemsMax, 1}) + (long long)G * 8 + 16;
+  const long long xGrp = (long long)std::max(p.heads, 1) * std::max(rg4, 1) + 16;
+  const long long dItem = std::max({(long long)qtp, (long long)perSg0, (long long)perSg1,
+                                    (long long)rg4 * qtp, (long long)G, 1LL});
+  const long long dGrp = std::max({(long long)p.heads, (long long)rg4, (long long)rg8,
+                                   (long long)std::max(nQuad, 1), (long long)std::max(nTrip, 1), 1LL});
+  if (dItem * (xItem + 1) > 0xffffffffLL || dGrp * (xGrp + 1) > 0xffffffffLL) {
+    fprintf(stderr, "flash90_4x4: fl90FillItemDiv4x4 domain overflow (n=%d rows=%d heads=%d items=%d G=%d)\n",
+            p.n, p.rows, p.heads, p.items, G);
+    exit(1);
+  }
+}
+
 #if LF_FL90
 FL90_DEVI void mmaOL_H4(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n40k16.f16.f16.f16 "

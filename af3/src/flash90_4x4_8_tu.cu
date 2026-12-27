@@ -80,11 +80,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
-  auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const int G = (int)gridDim.x;
-  const int rotMode = (IS_P8 || nTrip == 0 || gcdInt(G, qtp) == 1) ? 0
-                    : (gcdInt(G + 1, qtp) == 1) ? 1
-                    : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
+  // (#1213 DANIAL/WARP, ported by GENIE) the rotation and every item divide below now come from
+  // host-precomputed reciprocals in Params. This gcd used to run per thread at kernel entry, and
+  // each divide below used to be an I2F/MUFU.RCP/F2I chain. Same indices, fewer instructions.
+  const int rotMode = IS_P8 ? 0 : (int)p.rot4x4;
+  [[maybe_unused]] const uint32_t ivPerSg = p8Rem1 ? p.ivPerSg1 : p.ivPerSg0;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip, bool& isPair) -> bool {
     if constexpr (IS_P8) {
       int item;
@@ -131,18 +132,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
       int sg, qi;
 #if LF_FL_DIVFREE
-      const unsigned grp = (unsigned)item / (unsigned)perSgP8;
+      const unsigned grp = (unsigned)fl90Div(item, ivPerSg);
       qi = item - (int)grp * perSgP8;
       if constexpr (ROW_HEADS) {
         if (heads == 4) { sg = (int)(grp >> 2); h = (int)(grp & 3u); }
-        else { sg = (int)(grp / (unsigned)heads); h = (int)grp - sg * heads; }
+        else { sg = fl90Div((int)grp, p.ivHeads); h = (int)grp - sg * heads; }
       } else {
         if (heads == 4) {
           const int g = (int)grp;
           const int hi = (g >= 2 * rg8), r = g - hi * (2 * rg8), lo = (r >= rg8);
           h = 2 * hi + lo; sg = r - lo * rg8;
         } else {
-          h = (int)(grp / (unsigned)rg8); sg = (int)grp - h * rg8;
+          h = fl90Div((int)grp, p.ivRg8); sg = (int)grp - h * rg8;
         }
       }
 #else
@@ -221,7 +222,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       if constexpr (ROW_HEADS) {
 #if LF_FL_DIVFREE
         if (heads == 4) { row0 = (grp >> 2) * 4; h = grp & 3; }
-        else { const int rg = (int)((unsigned)grp / (unsigned)heads); h = grp - rg * heads; row0 = rg * 4; }
+        else { const int rg = fl90Div(grp, p.ivHeads); h = grp - rg * heads; row0 = rg * 4; }
 #else
         const int rg = grp / heads; h = grp - rg * heads; row0 = rg * 4;
 #endif
@@ -231,7 +232,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           const int hi = (grp >= 2 * rg4), r = grp - hi * (2 * rg4), lo = (r >= rg4);
           h = 2 * hi + lo; row0 = (r - lo * rg4) * 4;
         } else {
-          h = (int)((unsigned)grp / (unsigned)rg4); const int rg = grp - h * rg4; row0 = rg * 4;
+          h = fl90Div(grp, p.ivRg4); const int rg = grp - h * rg4; row0 = rg * 4;
         }
 #else
         h = grp / rg4; const int rg = grp - h * rg4; row0 = rg * 4;
@@ -263,26 +264,26 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             const int D = (u < bal.HA ? u : bal.HA) + (v < bal.HB ? v : bal.HB);
             const bool heavy = (c < bal.E) ? (u < bal.HA) : (v < bal.HB);
             if (heavy) {
-              item = bal.P * G + D + nTrip * (D / nQuad);
+              item = bal.P * G + D + nTrip * fl90Div(D, p.ivNQuad);
             } else {
               const int rr = D + bal.totS - 1 - x;
-              item = bal.P * G + nQuad + rr + nQuad * (rr / nTrip);
+              item = bal.P * G + nQuad + rr + nQuad * fl90Div(rr, p.ivNTrip);
             }
           }
         } else {
-          const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
+          const int b = (rotMode == 0) ? (int)blockIdx.x : fl90ModG((int)blockIdx.x + k * rotMode, G, p.ivG);
           item = b + k * G;
           if (item >= p.items) return false;
         }
       } else {
-        const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
+        const int b = (rotMode == 0) ? (int)blockIdx.x : fl90ModG((int)blockIdx.x + k * rotMode, G, p.ivG);
         item = b + k * G;
         if (item >= p.items) return false;
       }
       int qi;
       if constexpr (ROW_HEADS) {
 #if LF_FL_DIVFREE
-        const unsigned gu = (unsigned)item / (unsigned)qtp;
+        const unsigned gu = (unsigned)fl90Div(item, p.ivQtp);
         const int g = (int)gu;
         qi = item - g * qtp;
         if (st.headPair && heads == 4) {
@@ -291,7 +292,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         } else if (heads == 4) {
           row0 = (int)(gu >> 2) * 4; h = (int)(gu & 3u);
         } else {
-          const int rg = (int)(gu / (unsigned)heads); h = g - rg * heads; row0 = rg * 4;
+          const int rg = fl90Div((int)gu, p.ivHeads); h = g - rg * heads; row0 = rg * 4;
         }
 #else
         const int g = item / qtp;
@@ -305,7 +306,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
       } else {
         const int hq = rg4 * qtp;
-        h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
+        h = fl90Div(item, p.ivHq); const int rem = item - h * hq, rg = fl90Div(rem, p.ivQtp);
         qi = rem - rg * qtp; row0 = rg * 4;
       }
       isTrip = (qi >= nQuad);
@@ -1037,11 +1038,17 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
     bal.kvFirst = kvfSaved;
   }
 #endif
+  // (#1213) one prefilled Params per grid this file can launch with. fl90FillItemDiv4x4 derives
+  // every reciprocal from p.n / p.rows / p.heads and the grid, exactly as the kernel derives the
+  // divisors themselves, and hard-stops if any divide would leave the identity's exact domain.
+  Params pG = p, pP8 = p;
+  fl90FillItemDiv4x4(pG, grid, totalItemsP8);
+  fl90FillItemDiv4x4(pP8, gridP8, totalItemsP8);
   constexpr size_t SMEM8T_P8 = 227408, SMEM8D_P8 = 231552;
   if (p.gate8) {           // (gated models - 10, 12 and 14 heads: f16 V, e4m3 out through the gates)
     auto launch = [&](auto k, int g, size_t sm, bool& ready) {
       setSmemOnce4(k, ready, sm);
-      launchPdl4Bal(k, dim3((unsigned)g), dim3(640), sm, p, bal, st, stream, pdlUse);
+      launchPdl4Bal(k, dim3((unsigned)g), dim3(640), sm, (g == gridP8 ? pP8 : pG), bal, st, stream, pdlUse);
     };
     auto goG = [&](auto rhTag) {
       constexpr bool RH = decltype(rhTag)::value;
@@ -1086,19 +1093,19 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
               auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M>;
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SMEM8T_P8);
-              launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+              launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, pP8, bal, st, stream, pdlUse);
               return;
             }
             if (CAN_1F_QWG && fl8_1f) {
               auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M>;
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SMEM8T_P8);
-              launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+              launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, pP8, bal, st, stream, pdlUse);
             } else {
               auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, false, 2, false, true, BT, false, P8_M>;
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SMEM8T_P8);
-              launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+              launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, pP8, bal, st, stream, pdlUse);
             }
             return;
           }
@@ -1109,12 +1116,12 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
             auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F_QWG, true, BT, true>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SM);
-            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
           } else {
             auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, false, BT, true>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SM);
-            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
           }
           return;
         }
@@ -1123,12 +1130,12 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
             auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F_QWG, true, BT>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SM);
-            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
           } else {
             auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, false, true, BT>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SM);
-            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
           }
           return;
         }
@@ -1136,12 +1143,12 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
           auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, false, BT>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SM);
-          launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+          launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
         } else {
           auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, 2, false, false, BT>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SM);
-          launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+          launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
         }
       };
       if (p.biasT) goBt(std::true_type{});
@@ -1161,14 +1168,14 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
                 auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, false, false, 0, false, true, BT, false, P8_M>;
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM8D_P8);
-                launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8D_P8, p, bal, st, stream, pdlUse);
+                launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8D_P8, pP8, bal, st, stream, pdlUse);
                 return;
               }
             }
             auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, false, false, 0, false, false, BT, false, 1>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM8D_P8);
-            launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8D_P8, p, bal, st, stream, pdlUse);
+            launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8D_P8, pP8, bal, st, stream, pdlUse);
             return;
           }
           if constexpr (LAST == 48 || LAST == 16) {
@@ -1176,7 +1183,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
               auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, false, false, 0, false, true, BT, false, 0>;
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SM);
-              launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+              launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
               return;
             }
           }
@@ -1184,7 +1191,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
         auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, 0, false, false, BT>;
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SM);
-        launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+        launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
       };
       if (p.biasT) goBt0(std::true_type{});
       else         goBt0(std::false_type{});
@@ -1194,12 +1201,12 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
       auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, CAN_1F, false>;
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SM);
-      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
     } else {
       auto k = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, false, false>;
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SM);
-      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, pG, bal, st, stream, pdlUse);
     }
   };
   auto goSp = [&](auto rhTag, auto apTag, auto v8tTag) {

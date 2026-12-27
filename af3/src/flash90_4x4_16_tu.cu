@@ -52,11 +52,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
-  auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const int G = (int)gridDim.x;
-  const int rotMode = (IS_P8 || nTrip == 0 || gcdInt(G, qtp) == 1) ? 0
-                    : (gcdInt(G + 1, qtp) == 1) ? 1
-                    : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
+  // (#1213 DANIAL/WARP, ported by GENIE) rotation and item divides from host reciprocals; see
+  // fl90FillItemDiv4x4. Same indices, no gcd loop at entry and no I2F/MUFU.RCP/F2I per divide.
+  const int rotMode = IS_P8 ? 0 : (int)p.rot4x4;
+  [[maybe_unused]] const uint32_t ivPerSg = p8Rem1 ? p.ivPerSg1 : p.ivPerSg0;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip, bool& isPair) -> bool {
     if constexpr (IS_P8) {
       const int item = (int)blockIdx.x + k * G;
@@ -64,12 +64,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       int sg, qi;
       if constexpr (ROW_HEADS) {
         const int hp = heads * perSgP8;
-        sg = item / hp; const int rem = item - sg * hp;
-        h = rem / perSgP8; qi = rem - h * perSgP8;
+        sg = fl90Div(fl90Div(item, ivPerSg), p.ivHeads); const int rem = item - sg * hp;
+        h = fl90Div(rem, ivPerSg); qi = rem - h * perSgP8;
       } else {
         const int sp = rg8 * perSgP8;
-        h = item / sp; const int rem = item - h * sp;
-        sg = rem / perSgP8; qi = rem - sg * perSgP8;
+        h = fl90Div(fl90Div(item, ivPerSg), p.ivRg8); const int rem = item - h * sp;
+        sg = fl90Div(rem, ivPerSg); qi = rem - sg * perSgP8;
       }
       if (qi < perRowP8) {
         isPair = false; isTrip = p8Rem1 && (qi == qFullP8); row0 = (sg << 3); q0 = (qi << 2) * BQ;
@@ -113,30 +113,30 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         isTrip = false;
       }
       if constexpr (ROW_HEADS) {
-        const int rg = grp / heads; h = grp - rg * heads; row0 = rg * 4;
+        const int rg = fl90Div(grp, p.ivHeads); h = grp - rg * heads; row0 = rg * 4;
       } else {
-        h = grp / rg4; const int rg = grp - h * rg4; row0 = rg * 4;
+        h = fl90Div(grp, p.ivRg4); const int rg = grp - h * rg4; row0 = rg * 4;
       }
       q0 = qTile0 * BQ;
       return true;
     } else {
       isPair = false;
-      const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
+      const int b = (rotMode == 0) ? (int)blockIdx.x : fl90ModG((int)blockIdx.x + k * rotMode, G, p.ivG);
       const int item = b + k * G;
       if (item >= p.items) return false;
       int qi;
       if constexpr (ROW_HEADS) {
-        const int g = item / qtp;
+        const int g = fl90Div(item, p.ivQtp);
         qi = item - g * qtp;
         if (st.headPair && heads == 4) {
           const int hi = (g >= 2 * rg4), x = g - hi * (2 * rg4);
           row0 = 4 * (x >> 1); h = (hi << 1) + (x & 1);
         } else {
-          const int rg = g / heads; h = g - rg * heads; row0 = rg * 4;
+          const int rg = fl90Div(g, p.ivHeads); h = g - rg * heads; row0 = rg * 4;
         }
       } else {
         const int hq = rg4 * qtp;
-        h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
+        h = fl90Div(item, p.ivHq); const int rem = item - h * hq, rg = fl90Div(rem, p.ivQtp);
         qi = rem - rg * qtp; row0 = rg * 4;
       }
       isTrip = (qi >= nQuad);
@@ -858,6 +858,10 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   const int perRowP8 = p8Rem1 ? (((qt1 - 5) >> 2) + 1) : ((qt1 - 2) >> 2);
   const int totalItemsP8 = (rg4 >> 1) * p.heads * (2 * perRowP8 + 1);
   const int gridP8 = usePair8 ? std::min(totalItemsP8, sms) : grid;
+  // (#1213) one prefilled Params per grid this file launches with; see fl90FillItemDiv4x4.
+  Params pG = p, pP8 = p;
+  fl90FillItemDiv4x4(pG, grid, totalItemsP8);
+  fl90FillItemDiv4x4(pP8, gridP8, totalItemsP8);
   constexpr size_t SMEM_P8 = 231552;
   auto go = [&](auto rhTag, auto apTag, auto spTag, auto btTag) {
     constexpr bool AP = decltype(apTag)::value;
@@ -872,21 +876,21 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
                 auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, GATED>;
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM_P8);
-                launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+                launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, pP8, st, stream, pdlUse);
                 return;
               }
             }
             auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 1, GATED>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM_P8);
-            launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+            launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, pP8, st, stream, pdlUse);
             return;
 #else
             constexpr int P8_M = (LAST == 32) ? 2 : 1;
             auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, P8_M, GATED>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM_P8);
-            launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+            launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, pP8, st, stream, pdlUse);
             return;
 #endif
           }
@@ -894,7 +898,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
         auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, GATED>;
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SMEM);
-        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, pG, st, stream, pdlUse);
         return;
       }
       if constexpr (!BT) {
@@ -902,13 +906,13 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
           auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, false, false, 0, GATED>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM);
-          launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+          launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, pG, st, stream, pdlUse);
           return;
         }
         auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, false, false, false, 0, GATED>;
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SMEM);
-        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, pG, st, stream, pdlUse);
         return;
       }
     } else {
@@ -920,21 +924,21 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
               auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, false, true, true, BT, 2, GATED>;
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SMEM_P8);
-              launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+              launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, pP8, st, stream, pdlUse);
               return;
             }
           }
           auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, false, true, true, BT, 1, GATED>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM_P8);
-          launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+          launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, pP8, st, stream, pdlUse);
           return;
 #else
           constexpr int P8_M = (LAST == 32) ? 2 : 1;
           auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, false, true, true, BT, P8_M, GATED>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM_P8);
-          launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+          launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, pP8, st, stream, pdlUse);
           return;
 #endif
         }
@@ -944,7 +948,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
           auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, true, true, BT, 0, GATED>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM);
-          launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+          launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, pG, st, stream, pdlUse);
           return;
         }
       }
@@ -953,14 +957,14 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
           auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, false, false, false, BT, 1, GATED>;
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM_P8);
-          launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+          launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, pP8, st, stream, pdlUse);
           return;
         }
       }
       auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, false, false, BT, 0, GATED>;
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SMEM);
-      launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+      launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, pG, st, stream, pdlUse);
     }
   };
   auto goSp = [&](auto rhTag, auto apTag) {

@@ -91,11 +91,23 @@ struct Params {
   // (with pv8tPack: a pair's queries and gates alone, [2 W], the gates its second half)
   float e8Sc = 1.f;                 // (gated 4 x 4: the e4m3 output's scale)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
+  // (#1213 DANIAL + WARP 560f103a, the 4x4 forms ported by GENIE: host-precomputed unsigned
+  //  reciprocals, so itemAt carries no runtime integer division - no I2F/MUFU.RCP/F2I chain and
+  //  no per-thread gcd loop at kernel entry. floor(x / d) == __umulhi(x + 1u, 0xffffffffu / d),
+  //  exact for every x with d * (x + 1) <= 0xffffffff; fl90FillItemDiv4x4 refuses otherwise.
+  //  ivPerSg0 / ivPerSg1 are perSgP8 for p8Rem1 false / true: the kernel's p8Rem1 depends on its
+  //  PAIR8 template argument, so the host sends both rather than guessing which body will run.)
+  uint32_t ivG = 0, ivQtp = 0, ivHeads = 0, ivRg4 = 0, ivRg8 = 0, ivHq = 0;
+  uint32_t ivNQuad = 0, ivNTrip = 0, ivPerSg0 = 0, ivPerSg1 = 0;
+  uint8_t rot4x4 = 0;        // (the item rotation the 4x4 kernels used to derive with gcd; IS_P8 bodies ignore it)
 };
 
 #define FL90_DEVI __device__ __forceinline__
 #if LF_FL90
 FL90_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+// (#1213) floor(x / d) from the host's reciprocal; callers pass x >= 0 only.
+FL90_DEVI int fl90Div(int x, uint32_t inv) { return (int)__umulhi((uint32_t)x + 1u, inv); }
+FL90_DEVI int fl90ModG(int x, int G, uint32_t invG) { return x - fl90Div(x, invG) * G; }
 FL90_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
 FL90_DEVI void barArrive(uint64_t* b) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n" :: "r"(su(b)) : "memory"); }
 // Before a buffer this warp read with ordinary loads (ld.shared, ldmatrix) is given back to the TMA: the TMA is another proxy, and PTX
