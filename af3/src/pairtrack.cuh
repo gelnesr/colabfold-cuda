@@ -3868,6 +3868,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
     size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
+    // Counting, not inferring: KITE asked (issue 8 #8126019811) for the real per-chunk `prs` at the
+    // goutw90 call site rather than an argument from the source. Set LF_GOUTW_TRACE=1 to get one
+    // line per chunk here (the dimensions as they actually arrive) and one at the gate itself.
+    // Off by default and costs a getenv per chunk when off; it changes no arithmetic.
+    if (getenv("LF_GOUTW_TRACE")) {
+      static LF_TLS int gwChunkTrace = 0;
+      if (gwChunkTrace < 24) {
+        gwChunkTrace++;
+        fprintf(stderr, "[goutw chunk] n=%d C=%d Wd=%d D=%d heads=%d r0=%zu rows=%zu prs=%zu R=%zu tr=%d\n",
+                n, C, Wd, D, heads, (size_t)r0, (size_t)rows, (size_t)prs, (size_t)R, (int)tr);
+      }
+    }
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
     const T* act = streamNorm || gFused || anyI8 || mx8PairIn ? nullptr : norm + r0 * n * C;
     if (streamNorm && !gFused && !anyI8 && !mx8PairIn) {
@@ -4126,7 +4138,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // (448: LF_GOUTW448. 512 and heads of 64, Chai-1's: LF_GOUTW_MORE. Nothing below reads the head width, runGated8 writes g8
           // for both; they wait for an accuracy score of their own. goutw90.cuh)
           const bool gwMore = (C == 512 || D == 64) && LF_GOUTW_MORE;
-          if (haccAllowed() && !trOutChunk && Wd == C && (C == 256 || C == 320 || C == 512 || (LF_GOUTW448 && C == 448) || (LF_GOUTW384 && C == 384)) &&
+          const bool gwWidth = (C == 256 || C == 320 || C == 512 || (LF_GOUTW448 && C == 448) || (LF_GOUTW384 && C == 384));
+          if (getenv("LF_GOUTW_TRACE")) {
+            static LF_TLS int gwGateTrace = 0;
+            if (gwGateTrace < 24) {
+              gwGateTrace++;
+              fprintf(stderr, "[goutw gate] n=%d C=%d Wd=%d D=%d prs=%zu | hacc=%d !trOutChunk=%d WdEqC=%d width=%d dOk=%d sms=%d prsOk=%d -> %d\n",
+                      n, C, Wd, D, (size_t)prs, (int)haccAllowed(), (int)!trOutChunk, (int)(Wd == C), (int)gwWidth,
+                      (int)(((D == 32 && C != 512) || gwMore)), gsms, (int)(prs >= (size_t)LF_GOUTW_MINPRS),
+                      (int)(haccAllowed() && !trOutChunk && Wd == C && gwWidth && ((D == 32 && C != 512) || gwMore) &&
+                            gsms >= 132 && prs >= (size_t)LF_GOUTW_MINPRS));
+            }
+          }
+          if (haccAllowed() && !trOutChunk && Wd == C && gwWidth &&
               ((D == 32 && C != 512) || gwMore) && gsms >= 132 && prs >= (size_t)LF_GOUTW_MINPRS) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
