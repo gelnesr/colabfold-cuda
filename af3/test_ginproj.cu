@@ -45,9 +45,22 @@ __device__ __forceinline__ uint32_t su(const void* p) { return (uint32_t)__cvta_
 // 128-byte swizzle, as ginw90.cuh:99. Rows of 128 B; the XOR touches bits 4..6 only, so any
 // 4-byte-aligned store stays 4-byte aligned under it.
 __device__ __forceinline__ uint32_t swz128(uint32_t r, uint32_t cb) { return r * 128u + (cb ^ ((r & 7u) << 4)); }
-// K-major, 128-byte swizzle: rows of 128 B, 8-row groups 1024 B apart (glu90.cuh:83).
+// The descriptor the shipped fp8 path actually uses (ginw90.cuh:100): start address, leading byte
+// offset field ZERO, stride 1024 B, swizzle mode 1 (128-byte).
+//
+// glu90.cuh:83's desc() sets the leading-byte-offset field to 1 and is for a different operand
+// shape. Using it here assembled and ran and gave wrong answers whose error grew with NBLK, which
+// is the shape of a descriptor fault rather than of arithmetic: every block reads a tile that is
+// almost right.
 __device__ __forceinline__ uint64_t pdesc(uint32_t a) {
-  return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62);
+  return ((uint64_t)(a >> 4) & 0x3fffULL) | (64ULL << 32) | (1ULL << 62);
+}
+// A compiler fence on the accumulator. The wgmma asm declares D write-only ("=f"), so without
+// this nothing stops ptxas reordering a read of acc across the MMA that fills it. The shipped
+// epilogue does the same thing for the same reason (ginw90.cuh:183).
+template <int N> __device__ __forceinline__ void fence_regs(float (&a)[N]) {
+#pragma unroll
+  for (int i = 0; i < N; ++i) asm volatile("" : "+f"(a[i]) :: "memory");
 }
 __device__ __forceinline__ uint32_t cvt_e4x2(float a, float b) {
   // The e4m3x2 destination is .b16, not .b32: "=r" on a .b32 gives ptxas "Arguments mismatch for
@@ -119,7 +132,7 @@ struct Sm {
   static constexpr int SMEM = B_O + 128 * 4;
 };
 
-template <int C, int NBLK>
+template <int C, int NBLK, bool BKMAJOR>
 __global__ void __launch_bounds__(128, 1)
 ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
          const uint8_t* __restrict__ wsm,       // [NBLK][16384] stored e4m3 W, swizzled by the host
@@ -129,6 +142,7 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
          float* __restrict__ out) {             // [64][128]
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using L = Sm<C, NBLK>;
+  (void)0;
   extern __shared__ __align__(1024) unsigned char smem[];
   const int tid = threadIdx.x;
   const int row = tid >> 1, half = tid & 1;     // two ADJACENT lanes a row: the butterfly is shfl 1
@@ -217,6 +231,7 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
     chunk128(acc, pdesc(su(smem + L::A_O)), pdesc(su(smem + L::W_O + b * 16384)));
     wgc();
     wgw0();
+    fence_regs(acc);
 
     // The drain: this block's partial, scaled back, added in. (NBLK-1)*64 extra f32 operations a
     // thread against roughly 8,192 MACs.
@@ -261,7 +276,7 @@ static float bf16rt(float v) { __nv_bfloat16 h = __float2bfloat16(v); return __b
 
 static int g_pass = 0, g_fail = 0;
 
-template <int C, int NBLK>
+template <int C, int NBLK, bool BKMAJOR>
 void run(const char* tag, int mode) {
   static_assert(NBLK == (C + 127) / 128, "NBLK must be ceil(C/128)");
   std::mt19937 rng(1234 + mode * 17 + C);
@@ -320,7 +335,11 @@ void run(const char* tag, int mode) {
       const int c = b * 128 + k;
       for (int n = 0; n < 128; ++n) {
         const double t = (c < C) ? W[(size_t)c * 128 + n] : 0.0;
-        const uint32_t off = (uint32_t)k * 128u + ((uint32_t)n ^ (((uint32_t)k & 7u) << 4));
+        // fp8 wgmma takes BOTH operands K-major, so B's rows should be N and its columns K.
+        // Both orientations are run, because this is the one thing the headers do not say
+        // outright and guessing it costs a whole debugging cycle.
+        const uint32_t off = BKMAJOR ? ((uint32_t)n * 128u + ((uint32_t)k ^ (((uint32_t)n & 7u) << 4)))
+                                     : ((uint32_t)k * 128u + ((uint32_t)n ^ (((uint32_t)k & 7u) << 4)));
         __nv_fp8_e4m3 e = (__nv_fp8_e4m3)(float)t;
         hw[(size_t)b * 16384 + off] = e.__x;
       }
@@ -340,8 +359,8 @@ void run(const char* tag, int mode) {
   cudaMalloc(&dout, 64 * 128 * 4);
 
   using L = Sm<C, NBLK>;
-  cudaFuncSetAttribute(ginProjK<C, NBLK>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
-  ginProjK<C, NBLK><<<1, 128, L::SMEM>>>(dx, dw, dg, dh, db, dout);
+  cudaFuncSetAttribute(ginProjK<C, NBLK, BKMAJOR>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
+  ginProjK<C, NBLK, BKMAJOR><<<1, 128, L::SMEM>>>(dx, dw, dg, dh, db, dout);
   cudaError_t e = cudaDeviceSynchronize();
   if (e != cudaSuccess) {
     printf("  %-28s C=%-4d  LAUNCH/EXEC FAILED: %s\n", tag, C, cudaGetErrorString(e));
@@ -359,26 +378,34 @@ void run(const char* tag, int mode) {
       worst = std::max(worst, std::fabs(got[(size_t)r * 128 + j] - ref[(size_t)r * 128 + j]) / den);
   }
   const bool ok = worst < 0.12 && std::isfinite(worst);
-  printf("  %-28s C=%-4d NBLK=%d  smem=%-7d  worst per-row rel err %.3e  %s\n",
-         tag, C, NBLK, L::SMEM, worst, ok ? "PASS" : "FAIL");
+  printf("  %-28s C=%-4d NBLK=%d B=%-7s worst per-row rel err %.3e  %s\n",
+         tag, C, NBLK, BKMAJOR ? "k-major" : "n-major", worst, ok ? "PASS" : "FAIL");
   if (ok) ++g_pass; else ++g_fail;
   cudaFree(dx); cudaFree(dw); cudaFree(dg); cudaFree(dh); cudaFree(db); cudaFree(dout);
 }
 
+template <bool BK>
+void suite() {
+  run<256, 2, BK>("ordinary", 0);
+  run<384, 3, BK>("ordinary", 0);
+  run<512, 4, BK>("ordinary", 0);
+  run<320, 3, BK>("ordinary (padded tail)", 0);
+  run<448, 4, BK>("ordinary (padded tail)", 0);
+  printf("\n");
+  run<384, 3, BK>("per-block offsets, wild rows", 1);
+  run<320, 3, BK>("per-block offsets, wild rows", 1);
+  printf("\n");
+  run<384, 3, BK>("flat block 0 (KITE's case)", 2);
+  run<320, 3, BK>("flat block 0 (KITE's case)", 2);
+}
+
 int main() {
   printf("gin projection on the GPU, against a float64 LayerNorm-then-project reference\n");
-  printf("tolerance 0.12 - e4m3 operands against float64, so ~4e-2 is the expected floor\n\n");
-  run<256, 2>("ordinary", 0);
-  run<384, 3>("ordinary", 0);
-  run<512, 4>("ordinary", 0);
-  run<320, 3>("ordinary (padded tail)", 0);
-  run<448, 4>("ordinary (padded tail)", 0);
-  printf("\n");
-  run<384, 3>("per-block offsets, wild rows", 1);
-  run<320, 3>("per-block offsets, wild rows", 1);
-  printf("\n");
-  run<384, 3>("flat block 0 (KITE's case)", 2);
-  run<320, 3>("flat block 0 (KITE's case)", 2);
+  printf("tolerance 0.12 - e4m3 operands against float64, so ~4e-2 is the expected floor\n");
+  printf("\n-- B operand laid out K-major (rows = n, cols = k) --\n");
+  suite<true>();
+  printf("\n-- B operand laid out N-major (rows = k, cols = n) --\n");
+  suite<false>();
   printf("\n%d passed, %d failed -- %s\n", g_pass, g_fail, g_fail ? "FAILURES" : "all pass");
   return g_fail ? 1 : 0;
 }
