@@ -132,7 +132,7 @@ struct Sm {
   static constexpr int SMEM = B_O + 128 * 4;
 };
 
-template <int C, int NBLK, bool BKMAJOR>
+template <int C, int NBLK, bool BKMAJOR, bool RAW = false>
 __global__ void __launch_bounds__(128, 1)
 ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
          const uint8_t* __restrict__ wsm,       // [NBLK][16384] stored e4m3 W, swizzled by the host
@@ -192,7 +192,7 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
       bs += v[j];
     }
     bs += __shfl_xor_sync(0xffffffffu, bs, 1);
-    const float mb = bs / (float)live;          // live, not 128
+    const float mb = RAW ? 0.f : bs / (float)live;          // live, not 128
 
     // gamma rides on the A side, which is where the shipped ginw90ManyK already puts it
     // (it packs ((x*r + nmr)*gamma + beta)*16). So the MMA's B operand stays the stored e4m3 W
@@ -203,14 +203,14 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
 #pragma unroll
     for (int j = 0; j < 64; ++j) {
       const int c = base + j;
-      if (c < C) { v[j] = (v[j] - mb) * gam[c]; mx = fmaxf(mx, fabsf(v[j])); }
+      if (c < C) { v[j] = RAW ? v[j] : (v[j] - mb) * gam[c]; mx = fmaxf(mx, fabsf(v[j])); }
       else v[j] = 0.f;
     }
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
     // Power of two, so dividing by it and multiplying back is EXACT in e4m3 - an exponent shift,
     // not a rounding. A flat block gives mx == 0; its scale is 1 and its packed rows are zeros,
     // and it still contributes through m_b H_b below. That is KITE's case (issue 8 #8123937609).
-    const float sc = (mx > 0.f) ? exp2f(ceilf(log2f(mx * (1.f / 448.f)))) : 1.f;
+    const float sc = RAW ? 1.f : ((mx > 0.f) ? exp2f(ceilf(log2f(mx * (1.f / 448.f)))) : 1.f);
     const float isc = 1.f / sc;
 
     if (half == 0) reinterpret_cast<float*>(smem + L::M_O)[b * 64 + row] = mb;
@@ -261,10 +261,21 @@ ginProjK(const __nv_bfloat16* __restrict__ x,   // [64][C] row-major bf16
       k10 = fmaf(d1, hs[b * 128 + c0], k10);
       k11 = fmaf(d1, hs[b * 128 + c1], k11);
     }
-    out[r0 * 128 + c0] = rs[r0] * (tot[4 * nbb + 0] + k00) + bs2[c0];
-    out[r0 * 128 + c1] = rs[r0] * (tot[4 * nbb + 1] + k01) + bs2[c1];
-    out[r1 * 128 + c0] = rs[r1] * (tot[4 * nbb + 2] + k10) + bs2[c0];
-    out[r1 * 128 + c1] = rs[r1] * (tot[4 * nbb + 3] + k11) + bs2[c1];
+    if constexpr (RAW) {
+      // Bisection mode: the plain quantized matmul, with the centring, the scale, gamma, r, the
+      // H correction and the bias all switched off. If this disagrees with the host the fault is
+      // in the MMA plumbing - descriptor, swizzle, or the accumulator-to-(row, col) mapping -
+      // and not in any of the arithmetic the fusion adds.
+      out[r0 * 128 + c0] = tot[4 * nbb + 0];
+      out[r0 * 128 + c1] = tot[4 * nbb + 1];
+      out[r1 * 128 + c0] = tot[4 * nbb + 2];
+      out[r1 * 128 + c1] = tot[4 * nbb + 3];
+    } else {
+      out[r0 * 128 + c0] = rs[r0] * (tot[4 * nbb + 0] + k00) + bs2[c0];
+      out[r0 * 128 + c1] = rs[r0] * (tot[4 * nbb + 1] + k01) + bs2[c1];
+      out[r1 * 128 + c0] = rs[r1] * (tot[4 * nbb + 2] + k10) + bs2[c0];
+      out[r1 * 128 + c1] = rs[r1] * (tot[4 * nbb + 3] + k11) + bs2[c1];
+    }
   }
 #endif
 }
@@ -276,7 +287,7 @@ static float bf16rt(float v) { __nv_bfloat16 h = __float2bfloat16(v); return __b
 
 static int g_pass = 0, g_fail = 0;
 
-template <int C, int NBLK, bool BKMAJOR>
+template <int C, int NBLK, bool BKMAJOR, bool RAW = false>
 void run(const char* tag, int mode) {
   static_assert(NBLK == (C + 127) / 128, "NBLK must be ceil(C/128)");
   std::mt19937 rng(1234 + mode * 17 + C);
@@ -311,7 +322,20 @@ void run(const char* tag, int mode) {
     }
   }
 
+  // RAW bisection reference: the plain quantized matmul the kernel does with everything off.
+  if (RAW) {
+    std::vector<double> rr((size_t)64 * 128, 0.0);
+    for (int r = 0; r < 64; ++r)
+      for (int j = 0; j < 128; ++j) {
+        double a = 0.0;
+        for (int c = 0; c < C; ++c) a += (double)e4m3rt((float)X[r * C + c]) * W[(size_t)c * 128 + j];
+        rr[(size_t)r * 128 + j] = a;
+      }
+    ref_override = rr;
+  }
+
   // float64 reference: LayerNorm, then project.
+  std::vector<double> ref_override;
   std::vector<double> ref((size_t)64 * 128, 0.0);
   for (int r = 0; r < 64; ++r) {
     double s = 0, ss = 0;
@@ -323,6 +347,8 @@ void run(const char* tag, int mode) {
       ref[(size_t)r * 128 + j] = a;
     }
   }
+
+  if (!ref_override.empty()) ref = ref_override;
 
   std::vector<__nv_bfloat16> hx(64 * C);
   for (int i = 0; i < 64 * C; ++i) hx[i] = __float2bfloat16((float)X[i]);
@@ -359,8 +385,8 @@ void run(const char* tag, int mode) {
   cudaMalloc(&dout, 64 * 128 * 4);
 
   using L = Sm<C, NBLK>;
-  cudaFuncSetAttribute(ginProjK<C, NBLK, BKMAJOR>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
-  ginProjK<C, NBLK, BKMAJOR><<<1, 128, L::SMEM>>>(dx, dw, dg, dh, db, dout);
+  cudaFuncSetAttribute(ginProjK<C, NBLK, BKMAJOR, RAW>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
+  ginProjK<C, NBLK, BKMAJOR, RAW><<<1, 128, L::SMEM>>>(dx, dw, dg, dh, db, dout);
   cudaError_t e = cudaDeviceSynchronize();
   if (e != cudaSuccess) {
     printf("  %-28s C=%-4d  LAUNCH/EXEC FAILED: %s\n", tag, C, cudaGetErrorString(e));
@@ -402,6 +428,12 @@ void suite() {
 int main() {
   printf("gin projection on the GPU, against a float64 LayerNorm-then-project reference\n");
   printf("tolerance 0.12 - e4m3 operands against float64, so ~4e-2 is the expected floor\n");
+  printf("\n-- bisection: plain quantized matmul, every fused term switched off --\n");
+  run<256, 2, true,  true>("raw matmul", 0);
+  run<256, 2, false, true>("raw matmul", 0);
+  run<384, 3, true,  true>("raw matmul", 0);
+  run<384, 3, false, true>("raw matmul", 0);
+
   printf("\n-- B operand laid out K-major (rows = n, cols = k) --\n");
   suite<true>();
   printf("\n-- B operand laid out N-major (rows = k, cols = n) --\n");
