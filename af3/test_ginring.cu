@@ -36,6 +36,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
+#include <thread>
+#include <chrono>
+#include <unistd.h>
 #include <cuda_runtime.h>
 
 // Same preamble as test_goutw90x.cu: the goutw90 headers are written to be included after the
@@ -83,7 +86,8 @@ using PL = LayWG<__nv_fp8_e4m3, C, WD, 64, RG, STG, NSLOT, WRES, WBUF, KSP, GRA,
 
 template <int C, int WD, int RG, int STG, bool WRES, int WBUF, int KSP, int NSLOT, bool GRA>
 __global__ void __launch_bounds__(PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA>::NTHR, 1)
-    ginRingProbeK(const uint8_t* __restrict__ src, uint32_t* __restrict__ out, int nRow, int nTile) {
+    ginRingProbeK(const uint8_t* __restrict__ src, uint32_t* __restrict__ out,
+                  volatile unsigned* __restrict__ prog, int nRow, int nTile) {
   using L = PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA>;
   extern __shared__ __align__(1024) unsigned char smem[];
   const int tid = (int)threadIdx.x, wg = tid / 128, lane = tid % 128;
@@ -121,14 +125,18 @@ __global__ void __launch_bounds__(PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA
       long long gt = 0;
       uint32_t rph = 0;
       for (int k = 0; k < nRow; ++k) {
+        prog[0] = 1u; __threadfence_system();          // about to wait on rBar for row k
         barWaitP(rBar, rph & 1); ++rph;
         for (int t = 0; t < nTile; ++t, ++gt) {
           const int s = (int)(gt % NSLOT), u = (int)(gt / NSLOT);
+          prog[0] = 2u; prog[1] = (unsigned)gt; __threadfence_system();   // waiting for slot s to drain
           if (u) barWaitP(empty + s, (uint32_t)((u - 1) & 1));
+          prog[0] = 3u; __threadfence_system();                            // filling slot s
           barArriveExpectP(full + s, L::SLOT);
           bulkCopy(L::slot(smem, s), src + (size_t)((k * nTile + t) % 8) * L::SLOT, L::SLOT, full + s);
         }
       }
+      prog[0] = 4u; __threadfence_system();            // producer done, leaving the CTA
     }
     return;
   }
@@ -160,7 +168,9 @@ __global__ void __launch_bounds__(PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA
     if (lane == 0) barArriveEP(rBar);
     for (int t = 0; t < nTile; ++t, ++gt) {
       const int s = (int)(gt % NSLOT);
+      if (lane == 0) { prog[4 + 2 * wg] = (unsigned)gt; prog[5 + 2 * wg] = 1u; __threadfence_system(); }
       barWaitP(full + s, (uint32_t)((gt / NSLOT) & 1));
+      if (lane == 0) { prog[5 + 2 * wg] = 2u; __threadfence_system(); }
       // Position-weighted so a slot read one early or one late cannot cancel out.
       const uint32_t* w = reinterpret_cast<const uint32_t*>(L::slot(smem, s));
       for (int i = lane; i < L::SLOT / 4; i += 128) acc += w[i] * (uint32_t)(gt + 1);
@@ -174,6 +184,7 @@ __global__ void __launch_bounds__(PL<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA
     // has finished draining this row's ring, because the ring spans every warpgroup's pair half
     // and a barSync is warpgroup-local.
     barSyncP(1 + wg, 128);
+    if (lane == 0) { prog[5 + 2 * wg] = 3u; __threadfence_system(); }     // at the row rendezvous
     if (lane == 0) barArriveEP(xBar);
     barWaitP(xBar, xph & 1); ++xph;
   }
@@ -193,13 +204,42 @@ void runCase(const uint8_t* dSrc, const std::vector<uint8_t>& hSrc, int nRow, in
   uint32_t* dOut = nullptr;
   cudaMalloc(&dOut, 4);
   cudaMemset(dOut, 0, 4);
+  // Host-MAPPED progress, so the watchdog can read it WHILE the kernel is wedged. A hung kernel
+  // cannot be interrupted to copy anything back, and that is exactly when its state matters;
+  // mapped memory plus __threadfence_system() is the only way to see inside one. This turns
+  // "case 2 hangs" into "warpgroup w is parked waiting for tile gt", which is the difference
+  // between reading and guessing.
+  unsigned* hProg = nullptr; unsigned* dProg = nullptr;
+  cudaHostAlloc(&hProg, 64 * sizeof(unsigned), cudaHostAllocMapped);
+  for (int i = 0; i < 64; ++i) hProg[i] = 0u;
+  cudaHostGetDevicePointer(&dProg, hProg, 0);
+  printf("ring C=%-4d WD=%-4d RG=%d STG=%d NSLOT=%d %s  SMEM=%-7d reg=%d  running...\n", C, WD, RG, STG,
+         NSLOT, tag, L::SMEM, L::MAXNREG);
+  fflush(stdout);
+  static const char* kProd[] = {"not started", "wait rBar", "wait empty", "filling", "done"};
+  static const char* kCons[] = {"not started", "wait full", "reading", "row rendezvous"};
+  std::thread wd([=]() {
+    for (int i = 0; i < 100; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (hProg[63] == 0xdeadu) return;
+    }
+    printf("  HANG after 10s. producer: %s (gt=%u)\n", kProd[hProg[0] < 5 ? hProg[0] : 0], hProg[1]);
+    for (int w = 0; w < RG; ++w)
+      printf("  HANG   consumer wg=%d: %s at gt=%u (slot %u, phase %u)\n", w,
+             kCons[hProg[5 + 2 * w] < 4 ? hProg[5 + 2 * w] : 0], hProg[4 + 2 * w],
+             hProg[4 + 2 * w] % NSLOT, (hProg[4 + 2 * w] / NSLOT) & 1);
+    printf("  (nRow=%d nTile=%d NSLOT=%d: the producer fills %d tiles a row)\n", nRow, nTile, NSLOT, nTile);
+    fflush(stdout);
+    _exit(2);
+  });
   auto k = ginRingProbeK<C, WD, RG, STG, WRES, WBUF, KSP, NSLOT, GRA>;
   cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
-  k<<<1, L::NTHR, L::SMEM>>>(dSrc, dOut, nRow, nTile);
+  k<<<1, L::NTHR, L::SMEM>>>(dSrc, dOut, dProg, nRow, nTile);
   cudaError_t le = cudaGetLastError();
   if (le != cudaSuccess) {
     printf("ring C=%-4d WD=%-4d RG=%d STG=%d NSLOT=%d %s  LAUNCH FAILED: %s\n", C, WD, RG, STG, NSLOT, tag, cudaGetErrorString(le));
     ++g_fail;
+    hProg[63] = 0xdeadu; wd.join(); cudaFreeHost(hProg);
     cudaFree(dOut);
     return;
   }
@@ -207,9 +247,11 @@ void runCase(const uint8_t* dSrc, const std::vector<uint8_t>& hSrc, int nRow, in
   if (se != cudaSuccess) {
     printf("ring C=%-4d WD=%-4d RG=%d STG=%d NSLOT=%d %s  EXEC FAILED: %s\n", C, WD, RG, STG, NSLOT, tag, cudaGetErrorString(se));
     ++g_fail;
+    hProg[63] = 0xdeadu; wd.join(); cudaFreeHost(hProg);
     cudaFree(dOut);
     return;
   }
+  hProg[63] = 0xdeadu; wd.join(); cudaFreeHost(hProg);
   uint32_t got = 0;
   cudaMemcpy(&got, dOut, 4, cudaMemcpyDeviceToHost);
   cudaFree(dOut);
@@ -224,8 +266,7 @@ void runCase(const uint8_t* dSrc, const std::vector<uint8_t>& hSrc, int nRow, in
       want += row * (uint32_t)RG;
     }
   const bool ok = got == want;
-  printf("ring C=%-4d WD=%-4d RG=%d STG=%d NSLOT=%d %s  SMEM=%-7d free=%d paid=%d reg=%d  %s\n", C, WD, RG,
-         STG, NSLOT, tag, L::SMEM, L::FREE_SLOTS, L::PAID_SLOTS, L::MAXNREG, ok ? "EXACT" : "MISMATCH");
+  printf("  -> free=%d paid=%d  %s\n", L::FREE_SLOTS, L::PAID_SLOTS, ok ? "EXACT" : "MISMATCH");
   if (ok) ++g_pass; else ++g_fail;
 }
 
