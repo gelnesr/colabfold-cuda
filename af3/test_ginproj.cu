@@ -50,9 +50,12 @@ __device__ __forceinline__ uint64_t pdesc(uint32_t a) {
   return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62);
 }
 __device__ __forceinline__ uint32_t cvt_e4x2(float a, float b) {
-  uint32_t v;
-  asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=r"(v) : "f"(b), "f"(a));
-  return v & 0xffffu;
+  // The e4m3x2 destination is .b16, not .b32: "=r" on a .b32 gives ptxas "Arguments mismatch for
+  // instruction 'cvt'" at every pack site. Operand order is (b, a) - a lands in the LOW byte.
+  // (ginw90.cuh:115)
+  uint16_t e;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(b), "f"(a));
+  return (uint32_t)e;
 }
 __device__ __forceinline__ float bflo(uint32_t u) { return __uint_as_float(u << 16); }
 __device__ __forceinline__ float bfhi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
