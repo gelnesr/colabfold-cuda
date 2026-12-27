@@ -2,6 +2,7 @@
 // relink rather than a rebuild. Carries only what the kernel needs: tr90's PTX helpers and gin90's
 // m64n128k16 wgmma wrapper (the same one gout90_tu.cu defines).
 #define LF_GOUTW90_TU 1
+#include <cstdio>
 #include "tu_common.cuh"
 #include "tr90_ptx.cuh"
 #ifndef LF_GIN90
@@ -337,12 +338,23 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
 // nonzero-mean eps 3) at production scales, with the sigma-only and uInv=1 negative controls run
 // against the same reference. Wd == C only: the probe sweep covers no other Wd, and an unproved
 // shape must not reach a user's fold.
-// Which C=320 ring depth to launch. Read once; 0 (the shipping layout) whenever LF_T320 is unset
-// or unparseable, so the default path cannot be changed by a typo in the environment.
+// Which C=320 ring depth to launch. Read once; 0 (the shipping layout) whenever LF_T320 is unset,
+// so the default path cannot be changed by a typo in the environment.
+//
+// It must NOT fall back silently when the variable is set but unusable. Ring depth changes no
+// arithmetic, so every arm of this experiment emits bit-identical output and the md5 column that
+// proves the LF_FUSET arms differed proves NOTHING here. An env var that fails to propagate, or a
+// typo like LF_T320=01, would then give four statistically identical arms and the tidy, wrong
+// conclusion "depth does not help", with nothing anywhere saying so. A silent default is right for
+// a user's fold and wrong for a measurement, so a set-but-unusable value says so on stderr.
 static inline int t320Arm() {
   static const int v = [] {
     const char* s = getenv("LF_T320");
-    if (!s || s[0] < '0' || s[0] > '3' || s[1] != 0) return 0;
+    if (!s) return 0;
+    if (s[0] < '0' || s[0] > '3' || s[1] != 0) {
+      fprintf(stderr, "goutw90: LF_T320='%s' is not 0..3; using arm 0 (the shipping ring)\n", s);
+      return 0;
+    }
     return s[0] - '0';
   }();
   return v;
@@ -355,6 +367,16 @@ bool tu_launchGoutwTransE8(const ParamsT& p, int C, int Wd, int sms, cudaStream_
     constexpr int RGV = decltype(rr)::value, STGV = decltype(ss)::value, NSV = decltype(nn)::value;
     constexpr bool WRV = decltype(wr)::value, TAV = decltype(ta)::value;
     using L = LayWT<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, NSV, true, WRV, true, TAV>;
+    // Say once, per process, which layout actually ran - read off the TEMPLATE, so it cannot
+    // disagree with the kernel that launched. This is what makes a ring-depth measurement
+    // auditable: the arms are bit-identical in output, so the run log is the only evidence that
+    // the arm under test is the arm that ran.
+    static LF_TLS bool said = false;
+    if (!said) {
+      said = true;
+      fprintf(stderr, "goutw90: trans C=%d RG=%d NSLOT=%d TRA=%d SMEM=%d\n",
+              CV, RGV, NSV, (int)TAV, (int)L::SMEM);
+    }
     static LF_TLS bool a = false;
     lf_tu::setSmemOnce((goutwTransK<__nv_fp8_e4m3, CV, WV, 64, RGV, STGV, NSV, 0, WRV, TAV>), a, (size_t)L::SMEM,
                        "goutw90::goutwTransK<e4m3>");
