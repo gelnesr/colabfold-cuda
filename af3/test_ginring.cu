@@ -329,6 +329,11 @@ int main() {
   runCase<512, 512, 3, 1, false, 4, 4, 3, true>(dSrc, hSrc, nRow, nTile);
 
   printf("-- the aliasing boundary: GNSLOT > free depth, so the ring spans BOTH regions --\n");
+  // C=128 is the only shipped shape with margin to spare (165,480 of 232,448), so it is the only
+  // one that can reach this case at all - every wider shape below comes back OVER. Without these
+  // two, the contiguous arm of LayWG::slot() would never be executed by anything.
+  runCase<128, 128, 3, 2, true,  0, 1, 7, true>(dSrc, hSrc, nRow, nTile);
+  runCase<128, 128, 3, 2, true,  0, 1, 8, true>(dSrc, hSrc, nRow, nTile);
   // Slots 0..RG*STG-1 are strided pair halves; the rest are contiguous at G_O. This is the case a
   // contiguous-ring assumption gets wrong, and it is the only one that exercises both arms of
   // LayWG::slot() in the same kernel.
