@@ -309,6 +309,49 @@ struct LayWG {
 // inside kernel templates; a member function of a class template does not get that latitude, and
 // the first build of this file failed on exactly that. Spelling the three instructions out here
 // costs nothing and makes the header includable at any point in the TU.
+// ===============================================================================================
+// THE TRANSPOSE TRAP, and what the shape of phase B has to be. (WARP #8125477058, KITE #8125446285)
+//
+// This is recorded here rather than in a note somewhere because it is the one thing that will
+// silently produce a plausible wrong answer rather than a crash or a visible error.
+//
+// pairtrack calls the row pass and then the column pass. Today's goutw90K with gp.tr == false
+// owns ONE i and 64 consecutive j. The packed gin the next pass consumes needs the opposite:
+// 64 i at ONE j, addressed as tok*n + prow. The gin projection itself does not care -- it is
+// elementwise in (i, j) and mixes only channels, so any 64 pair elements may be the MMA's M
+// dimension and the arithmetic is identical. What cares is WHERE the results land. Packing this
+// producer's tile as a column tile exchanges the two axes and does so silently, even at n = 640
+// where the two have the same extent and no bounds check can notice.
+//
+// KITE put a number on the scatter that the naive version implies: at n=600, i=599, j=0..63, every
+// output has kt=9 and logical key 23, and per head they touch 64 different 2 KiB K slices in 16
+// groups. Reusing the existing 2 KiB bulk store directly would overwrite other producers' keys.
+//
+// So the candidate is to RETILE the producer for the column pass -- fixed ar = prow, varying
+// b0 + r = tok -- leaving global storage unchanged, with both the g8 and pair TMA maps given
+// dimensions [channels, n, n], boxes [128, 1, 64] and [64, 1, 64], and coordinates
+// [channel, ar, b0]. The g8 load currently flattens two axes and would have to stop. rowPass
+// stays true. The cost is strided reads on the input side, which has to be priced, not assumed:
+// this trade can go either way and it is the reason both reviewers said to prototype the stores
+// before building any of the ring.
+//
+// The rest of the shape is settled:
+//   - Output blocks OUTER, k inner, one accumulator tile. (Both reviewers; it is also the only
+//     ordering whose working set fits, since A is e4m3 and an accumulator is f32.)
+//   - heads == 4 is NOT a constraint on the projection. ginw90.cuh:2208 checks heads*32 == C for
+//     PACK and the stores stride by the actual head count, so C=256 with heads=8 qualifies and
+//     Protenix-2 is reachable. The C=128 gate's heads==4 belongs to the attention that kernel
+//     also fuses, not to the C -> 4C projection.
+//   - The 16-wide bias projection is SEPARATE, after the 12 QKVG blocks at C=384, and G's bias
+//     stays separate from it.
+//   - BOUS may stay. WARP's "disable BOUS" is conditional on reclaiming ITS weights for the ring;
+//     this ring comes from the dead tile pool instead, so the weight reuse is untouched.
+//   - The final sP source must be staged in registers with a rendezvous BEFORE any in-place
+//     overwrite, which is what phase A does.
+//   - The comparison at the end is gout+gin TOGETHER, including bias, scratch moves and the
+//     transpose -- not projection time, which would flatter the fusion by hiding its own costs.
+// ===============================================================================================
+
 // The A operand's two primitives, spelled out here rather than reached for across headers. They
 // are three lines each and transcribed from ginw90.cuh:99 and :114, and the fused kernel's
 // translation unit does not otherwise include that header. Copying three lines is cheaper than an
