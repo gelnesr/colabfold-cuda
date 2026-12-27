@@ -98,7 +98,17 @@ struct LayWG {
   // the kernel body is one base plus an index - the same arithmetic LayWT uses, for the same
   // reason: a slot's phase is then (g / GNSLOT) & 1 for the lifetime of the kernel and never has
   // to be re-armed per tile row.
-  static constexpr int G_O = B::SMEM;
+  // ALIGNED, not just "after the row layout". B::SMEM ends with barrier words and a 960-byte
+  // alignment pad, so it is an arbitrary byte offset - at C=128/RG=3/STG=2 it is 165,368, which is
+  // not even 16-byte aligned. A ring slot placed there is a misaligned cp.async.bulk destination
+  // and the kernel dies with `misaligned address`. 128 because that is what the TMA's swizzle
+  // wants, not merely the 16 the bulk copy needs.
+  //
+  // Nothing sits at G_O unless the ring outgrows the aliased region (GRES == 0 otherwise), so for
+  // every shape that ships today this padding costs at most 127 bytes and changes nothing. It was
+  // found only because the probe was made to reach GNSLOT > ALIASED deliberately, at C=128, the
+  // one shipped shape with the margin to get there.
+  static constexpr int G_O = (B::SMEM + 127) & ~127;
   // Two barriers a slot (filled / drained), plus rBar for "the ring's bytes are ours again" and
   // xBar for the end-of-row rendezvous before the epilogue overwrites the aliased bytes.
   static constexpr int GBAR_O = G_O + GRES;
