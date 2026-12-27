@@ -260,6 +260,36 @@ bool tu_launchGoutwTransE8(const ParamsT& p, int C, int Wd, int sms, cudaStream_
   // NSLOT*SLOT == RG*PT identically, so the ring costs nothing and lookahead becomes RG-1 = 1
   // WHOLE group at every width - where NSLOT=3 gave only 0.5 of a group at C=256 and 0 at 320.
   GOUTWT_CASE(256, 256, 2, 1, 4, true,  true)     // SMEM 170,072  - Protenix-2, NBLK 2, aliased ring
+  // WARP's slot sweep (issue 8 #8121410148), which nobody has run and which three people have now
+  // pointed at. At this width the aliased ring's cap is RG*STG*PT/SLOT = 3, so the shipped NSLOT=3
+  // leaves the producer with ZERO lookahead - where one extra slot at C=256 measured -26.8% on the
+  // kernel (NSLOT=3 4413.67 ms, NSLOT=4 3228.69 ms, identical md5). The whole fold at 320 is
+  // currently +12.12% against its own control, so this is the one cheap thing that could repay it.
+  //
+  // Selected at RUNTIME, deliberately. The arms of that comparison must differ by a slot count and
+  // by nothing else; rebuilding between them would put a build difference inside the measurement,
+  // which is exactly what LF_FUSET being an env var already avoids for the fusion itself.
+  //
+  // SMEM, computed here independently and agreeing with WARP's figures to the byte:
+  //   NSLOT=3 TRA=0  179,800     NSLOT=6 TRA=0  229,000
+  //   NSLOT=4 TRA=0  196,200     NSLOT=8 TRA=1  212,648   (ring aliased into the dead pair tile,
+  //                                                        ending exactly at W_O = 155,648)
+  // All four are under the 232,448 budget. Anything else falls back to the shipped 3.
+  if (C == 320 && Wd == 320) {
+    static const int ns = [] {
+      const char* e = getenv("LF_TRANS_NSLOT");
+      const int v = e ? atoi(e) : 3;
+      return (v == 4 || v == 6 || v == 8) ? v : 3;
+    }();
+    using I1 = std::integral_constant<int, 1>;
+    using C320 = std::integral_constant<int, 320>;
+    using F = std::integral_constant<bool, false>;
+    using T = std::integral_constant<bool, true>;
+    if (ns == 4) return go(C320{}, C320{}, I1{}, I1{}, std::integral_constant<int, 4>{}, F{}, F{});
+    if (ns == 6) return go(C320{}, C320{}, I1{}, I1{}, std::integral_constant<int, 6>{}, F{}, F{});
+    if (ns == 8) return go(C320{}, C320{}, I1{}, I1{}, std::integral_constant<int, 8>{}, F{}, T{});
+    return go(C320{}, C320{}, I1{}, I1{}, std::integral_constant<int, 3>{}, F{}, F{});
+  }
   GOUTWT_CASE(320, 320, 1, 1, 3, false, false)   // SMEM 179,784  - Mol-1, NBLK 3, padded CP 384, streamed ring
   // 448 and 512 are NBLK = 4: 256 accumulator floats a thread before ln8, act8 or addressing, over
   // the register file on its own. Not a missing case - a different kernel. See the static_assert
