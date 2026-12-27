@@ -214,7 +214,25 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) ginw90ManyK(const __gr
             // Counted HERE, before the warp max and before anything derived from st
             // (KITE, issue 5 #8112820000): a NaN moment makes every difference below NaN, and
             // fmaxf returns its finite operand, so the maximum would quietly drop it.
-            const bool nf = !isfinite(st.x) || !isfinite(st.y);
+            //
+            // BOTH sides, not only the loaded one (KITE, issue 5 #8113785097; checked against the
+            // predicate in issue 8 #8123077872). `bad` below tests the moments RELATIVELY -
+            // fabsf(st.y - ss) <= 1e-2f * fmaxf(1.f, fabsf(ss)) - and at ss = +Inf the bound is
+            // itself +Inf, so Inf <= Inf holds and a locally infinite second moment compares EQUAL
+            // to a loaded (0, 0). A BF16 row of [2^64, -2^64, 0, ...] reduces to (0, +Inf) and was
+            // passing; the same pair the other way round was flagged, because only `st` was
+            // checked. Note it is infinity specifically, not nonfinite in general: a local NaN
+            // already fails, since a NaN operand makes the <= false and the negation true.
+            //
+            // The run that found it also shows what it looked like from outside. In that row
+            // rL = rsqrtf(Inf + 1e-5) = 0 against rR = rsqrtf(1e-5) = 316.2, so the worst
+            // normalised channel came out 5.833e21 - finite, so vcnt[3] recorded it - while
+            // vcnt[1] stayed zero. vcnt[3] > 0 with vcnt[1] == 0 is contradictory on its own
+            // terms and is the signature to assert on.
+            //
+            // This widens vcnt[2] from "the loaded moments were nonfinite" to "either side's
+            // were", which is what a verification counter should have been counting.
+            const bool nf = !isfinite(st.x) || !isfinite(st.y) || !isfinite(s) || !isfinite(ss);
             if (nf && slane == 0) atomicAdd(p.vcnt + 2, 1ull);
             const float mR = st.x * (1.f / C);
             const float rR = rsqrtf(fmaxf(st.y * (1.f / C) - mR * mR, 0.f) + 1e-5f), nR = -mR * rR;
