@@ -135,3 +135,26 @@ int main() {
   run<128>(1200, 1, sms);
   return 0;
 }
+
+// Result on one H100 80GB HBM3, 132 SMs, at 4717ad23:
+//
+//   n=600   WD=320   flat 0.448 ms (2194 GB/s)   retiled 0.478 ms (2054 GB/s)   1.07x
+//   n=1200  WD=320   flat 0.426 ms (2190 GB/s)   retiled 0.458 ms (2040 GB/s)   1.07x
+//   n=600   WD=448   flat 0.587 ms (2346 GB/s)   retiled 0.622 ms (2212 GB/s)   1.06x
+//   n=600   WD=256   flat 0.298 ms (2637 GB/s)   retiled 0.303 ms (2595 GB/s)   1.02x
+//   n=1200  WD=256   flat 0.285 ms (2626 GB/s)   retiled 0.302 ms (2474 GB/s)   1.06x
+//   n=600   WD=512   flat 0.569 ms (2767 GB/s)   retiled 0.593 ms (2655 GB/s)   1.04x
+//   n=600   WD=128   flat 0.159 ms (2475 GB/s)   retiled 0.164 ms (2391 GB/s)   1.04x
+//   n=1200  WD=128   flat 0.153 ms (2440 GB/s)   retiled 0.162 ms (2312 GB/s)   1.06x
+//
+// 2 to 7 percent, at 2.0 to 2.8 TB/s in both arms, so this is a memory-bound comparison and not
+// an artefact of some other bottleneck. The reason it is so cheap is visible in the shapes: a
+// row is Wd*2 bytes, 640 at 320 channels and 1,024 at 512, which is many times the 128-byte
+// cache line. Every byte fetched is used in both arms. What the retile loses is locality
+// BETWEEN rows, not within them, and 132 CTAs of 256 threads supply enough parallelism to cover
+// the extra page opens.
+//
+// What this does NOT say: it is a pure streaming read with nothing else running. In the kernel
+// the gathered read overlaps MMA work and competes for L2, so the real penalty could be smaller,
+// if it hides behind the MMAs, or larger, if it costs L2 residency the weights want. The bound
+// is what this buys, and the bound is small enough that the direction is worth the kernel.
