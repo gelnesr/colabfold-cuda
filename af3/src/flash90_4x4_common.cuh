@@ -1010,7 +1010,17 @@ FL90_DEVI void lanes4x4w(int tig, uint32_t (&r)[4]) {
   if (tig & 2) { r[0] = u0; r[1] = u1; r[2] = q0; r[3] = q1; } else { r[0] = p0; r[1] = p1; r[2] = u0; r[3] = u1; }
 }
 FL90_DEVI float gateF(float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); }
+#ifndef LF_ABL_GSFU
+#define LF_ABL_GSFU 0
+#endif
+#if LF_ABL_GSFU
+// ABLATION ONLY, never shipped (GENIE): the gate sigmoid without the SFU. Same operand, same
+// consumers, two FMAs in place of tanh.approx.f32, so the delta against stock is the MUFU pipe
+// alone. The value is wrong by construction; this arm exists to be timed, not to fold.
+FL90_DEVI float gate16(float v) { return fmaf(0.5f, 0.03125f * v, 0.5f); }
+#else
 FL90_DEVI float gate16(float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); }
+#endif
 FL90_DEVI float2 e4x2f(uint32_t u16) {
   uint32_t h2;
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
