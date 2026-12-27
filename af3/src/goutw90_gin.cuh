@@ -84,6 +84,39 @@
 // gout tail any more; and a CTA handoff with proxy ordering in both directions, the producer
 // included, with uniform nLoop and dry arrivals at RG > 1.
 //
+// ---------------------------------------------------------------------------------------------
+// THE READ-BEFORE-WRITE HAZARD: THE DESTINATIONS ARE DISJOINT, THE SOURCES ARE NOT
+//
+// WARP, issue 8 #8124573341. The ring and the packed last blocks are laid out disjointly from one
+// another, and a static_assert below holds that. It is not the dangerous overlap. The dangerous
+// one is that both of them land on top of SOME warpgroup's sP - the very bytes a group still has
+// to read its own last block out of.
+//
+// With st = base + wg*TILE and sP = st + XT, at C=384 RG2 NSLOT=4:
+//
+//   sP(wg=0) = [24,576, 40,960)   overlaps ring slots 1 and 2
+//   sP(wg=1) = [65,536, 81,920)   is EXACTLY the packed-last area of BOTH groups
+//
+// So wg0 writing its packed last block destroys wg1's source before wg1 has read it, and the
+// producer refilling slot 1 destroys wg0's. Verified at every shipped shape, not just 384 - 320
+// RG3 has sP(wg=0) overlapping both ring slot 1 and its own packed area, and 256/WD128 RG5 has
+// four separate collisions. There is no placement that avoids this, because the dead pool IS the
+// tile region: every byte of it is some group's st or sP.
+//
+// THE ORDER IS THEREFORE, AND A PER-WARPGROUP SYNC IS NOT ENOUGH:
+//
+//   1. every live group reads its final rounded sP and packs it to e4m3 IN REGISTERS
+//      (16 u32 a thread: 16,384 B of bf16 becomes 8,192 B of e4m3 over 128 threads)
+//   2. ONE CTA-WIDE rendezvous, including dry groups and the producer
+//   3. only then may any group store its packed block, and only then may the first weight TMA fly
+//
+// barSync(1 + wg) after wait_group.read protects a group from itself and from nothing else.
+//
+// And the packed last block is NOT transient: every output block's MMA reads all NBLK column
+// blocks, so it has to survive the whole gin phase alongside the A region. That is what makes the
+// ring/packed-last disjointness constraint real rather than a scheduling detail, and it is why
+// C=384 RG2 closes at exactly zero spare.
+//
 // CORRECTNESS NOTE, inherited from stage 1 and not to be rediscovered: the ring overlaps bytes
 // the epilogue writes. The handshake before the epilogue must be a CONSUMERS-ONLY rendezvous,
 // never a full CTA sync, because a full CTA sync deadlocks against a warp-specialised producer
