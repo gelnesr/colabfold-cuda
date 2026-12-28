@@ -1478,7 +1478,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 
 // The ticket is allocated on the first claiming launch made outside graph capture. A launch captured before that
 // gets nullptr and keeps the static schedule (same output), so a pass that only starts claiming under capture is safe.
-static inline uint32_t* flTicketDev(cudaStream_t stream) {
+// (one ticket buffer for all four tail units: defined in this unit, declared in flash90_4x4_8_l*_tu.cu)
+#ifdef FL8_4X4_LAST
+uint32_t* flTicketDev4x4(cudaStream_t stream);
+#else
+uint32_t* flTicketDev4x4(cudaStream_t stream) {
   static LF_TLS uint32_t* d = nullptr;
   if (!d) {
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -1487,12 +1491,13 @@ static inline uint32_t* flTicketDev(cudaStream_t stream) {
   }
   return d;
 }
+#endif
 template <int LAST>
 static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaStream_t stream, bool usePdl) {
   // (GENIE) a launch that claims items by ticket zeroes the ticket first (a captured memset, so every replay starts at 0).
   auto lp4 = [&](auto kern, dim3 g, dim3 b, size_t sm, const Params& pp, BalSched bb, SplitTail ss, cudaStream_t strm, bool pdl) {
     const bool want = (LF_FL_SP_DYN != 0) && !pdl && !ss.on && (pp.spBuf != nullptr);   // sparse launches only
-    if (want && (bb.ticket = flTicketDev(strm)) != nullptr) {
+    if (want && (bb.ticket = flTicketDev4x4(strm)) != nullptr) {
       if (cudaMemsetAsync(bb.ticket, 0, sizeof(uint32_t), strm) != cudaSuccess) { fprintf(stderr, "flash90_4x4: ticket memset failed\n"); exit(1); }
     }
     launchPdl4Bal(kern, g, b, sm, pp, bb, ss, strm, pdl);
@@ -1795,14 +1800,35 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   }
 }
 
+// Each tail width is a unit of its own (flash90_4x4_8_l{32,48,64}_tu.cu include this file with FL8_4X4_LAST set), so the
+// four instantiations compile in parallel: one unit held all of them and was the build's serial tail. Same kernels.
+#define FL8_4X4_UNIT(L) \
+  void run8_4x4L##L(const Params& p, int sms, bool rh, bool g, cudaStream_t s, bool pdl) { run8_4x4<L>(p, sms, rh, g, s, pdl); }
+#ifdef FL8_4X4_LAST
+#if FL8_4X4_LAST == 32
+FL8_4X4_UNIT(32)
+#elif FL8_4X4_LAST == 48
+FL8_4X4_UNIT(48)
+#elif FL8_4X4_LAST == 64
+FL8_4X4_UNIT(64)
+#else
+#error "FL8_4X4_LAST is 32, 48 or 64"
+#endif
+#else
+static_assert(BK == 64, "the l64 unit instantiates LAST = BK");
+void run8_4x4L32(const Params&, int, bool, bool, cudaStream_t, bool);
+void run8_4x4L48(const Params&, int, bool, bool, cudaStream_t, bool);
+void run8_4x4L64(const Params&, int, bool, bool, cudaStream_t, bool);
+
 void launchStreamRows8_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                              int peakShift, cudaStream_t stream, bool usePdl) {
   const bool gatherE8 = (mode == 10);
   (void)peakShift;
   if (last <= 16)      run8_4x4<16>(p, sms, rowHeads, gatherE8, stream, usePdl);
-  else if (last <= 32) run8_4x4<32>(p, sms, rowHeads, gatherE8, stream, usePdl);
-  else if (last <= 48) run8_4x4<48>(p, sms, rowHeads, gatherE8, stream, usePdl);
-  else                 run8_4x4<BK>(p, sms, rowHeads, gatherE8, stream, usePdl);
+  else if (last <= 32) run8_4x4L32(p, sms, rowHeads, gatherE8, stream, usePdl);
+  else if (last <= 48) run8_4x4L48(p, sms, rowHeads, gatherE8, stream, usePdl);
+  else                 run8_4x4L64(p, sms, rowHeads, gatherE8, stream, usePdl);
 }
+#endif
 
 }  // namespace fl90
