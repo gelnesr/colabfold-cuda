@@ -1215,14 +1215,35 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   }
 }
 
+// Each tail width is a unit of its own (flash90_4x4_16_l{32,48,64}_tu.cu include this file with FL16_4X4_LAST set), so the
+// four instantiations compile in parallel: one unit held all of them and was the build's serial tail. Same kernels.
+#define FL16_4X4_UNIT(L) \
+  void run16_4x4L##L(const Params& p, int sms, bool rh, cudaStream_t s, bool pdl) { \
+    p.gate8 ? run16_4x4<L, true>(p, sms, rh, s, pdl) : run16_4x4<L, false>(p, sms, rh, s, pdl); }
+#ifdef FL16_4X4_LAST
+#if FL16_4X4_LAST == 32
+FL16_4X4_UNIT(32)
+#elif FL16_4X4_LAST == 48
+FL16_4X4_UNIT(48)
+#elif FL16_4X4_LAST == 64
+FL16_4X4_UNIT(64)
+#else
+#error "FL16_4X4_LAST is 32, 48 or 64"
+#endif
+#else
+static_assert(BK == 64, "the l64 unit instantiates LAST = BK");
+void run16_4x4L32(const Params&, int, bool, cudaStream_t, bool);
+void run16_4x4L48(const Params&, int, bool, cudaStream_t, bool);
+void run16_4x4L64(const Params&, int, bool, cudaStream_t, bool);
+
 void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                               int peakShift, cudaStream_t stream, bool usePdl) {
   (void)mode; (void)peakShift;
   if (last <= 16)      p.gate8 ? run16_4x4<16, true>(p, sms, rowHeads, stream, usePdl) : run16_4x4<16, false>(p, sms, rowHeads, stream, usePdl);
-  else if (last <= 32) p.gate8 ? run16_4x4<32, true>(p, sms, rowHeads, stream, usePdl) : run16_4x4<32, false>(p, sms, rowHeads, stream, usePdl);
-  else if (last <= 48) p.gate8 ? run16_4x4<48, true>(p, sms, rowHeads, stream, usePdl) : run16_4x4<48, false>(p, sms, rowHeads, stream, usePdl);
-  else                 p.gate8 ? run16_4x4<BK, true>(p, sms, rowHeads, stream, usePdl) : run16_4x4<BK, false>(p, sms, rowHeads, stream, usePdl);
+  else if (last <= 32) run16_4x4L32(p, sms, rowHeads, stream, usePdl);
+  else if (last <= 48) run16_4x4L48(p, sms, rowHeads, stream, usePdl);
+  else                 run16_4x4L64(p, sms, rowHeads, stream, usePdl);
 }
-
+#endif
 
 }  // namespace fl90

@@ -413,7 +413,7 @@ for port in "${ports[@]}"; do
     heavy=(); rest=()
     for x in "${others[@]}"; do
       case "$(basename "$x")" in
-        tok90_tu.cu|gout90_tu.cu|tout90_tu.cu|flash90_keepkv_tu.cu|flash90_long.cu|flash90_4x4_8_tu.cu|flash90_4x4_8_l32_tu.cu|flash90_4x4_8_l48_tu.cu|flash90_4x4_8_l64_tu.cu|flash90_4x4_16_tu.cu|opmfused90_tu.cu)
+        tok90_tu.cu|gout90_tu.cu|tout90_tu.cu|flash90_keepkv_tu.cu|flash90_long.cu|flash90_4x4_8_tu.cu|flash90_4x4_8_l32_tu.cu|flash90_4x4_8_l48_tu.cu|flash90_4x4_8_l64_tu.cu|flash90_4x4_16_tu.cu|flash90_4x4_16_l32_tu.cu|flash90_4x4_16_l48_tu.cu|flash90_4x4_16_l64_tu.cu|opmfused90_tu.cu)
           heavy+=("$x") ;;
         *) rest+=("$x") ;;
       esac
