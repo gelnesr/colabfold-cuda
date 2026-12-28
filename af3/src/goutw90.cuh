@@ -179,6 +179,25 @@ static_assert(LayFor<half, 128, 128>::SMEM <= 232448, "goutw90<f16,128>");
 static_assert(LayFor<half, 256, 256>::SMEM <= 232448, "goutw90<f16,256>");
 static_assert(LayFor<__nv_fp8_e4m3, 256, 256>::SMEM <= 232448, "goutw90<e4m3,256>");
 
+// The fused column gin's own arguments (GIN only). Its maps, scales and pack are the ones
+// ginw90::run builds for the unfused ginw90ManyK<PACK> column pass, so the stores land where that
+// kernel's would and the column attention reads them unchanged.
+struct GinP {
+  CUtensorMap tm_w;     // e4m3 QKVG weight [NQ][C], box {128, 128, 1}, 128B swizzle
+  CUtensorMap tm_wb;    // e4m3 pair-bias weight [16][C], box {128, 16, 1}, 128B swizzle
+  CUtensorMap tm_o8;    // Q and G bytes {2C, n, n}, box {64, 64, 1}, 64B swizzle
+  CUtensorMap tm_vt;    // packed V, as ginw90::run builds it
+  uint8_t* kvPack = nullptr;
+  const float* qb = nullptr;         // the gate's bias, C
+  half* bias = nullptr;              // the pair bias, [heads][n][stride]; null = not this chunk
+  const float* hb = nullptr;         // [(NQ + 16)][NBLK + 1], launchGinHB
+  const unsigned* mxQBits = nullptr;
+  const unsigned* mxBBits = nullptr;
+  float qScaleLog2e = 0.f;
+  int heads = 0, stride = 0;
+  bool swap = false;
+};
+
 struct Params {
   CUtensorMap mx;            // gathered f16 [rows][Wd]: dims {Wd, rows, 1}, box {64, 64, 1}, 128B swizzle
   CUtensorMap mp;            // pair bf16 [n][n][C]: box {64, 64, 1} (rows) or {64, 1, 64} (columns)
@@ -202,6 +221,11 @@ struct Params {
   // the weight, which is where the shipped ginw90ManyK already puts it, so the streamed QKVG
   // weight stays exactly the one the unfused path uses and no weight preparation has to change.
   const float* gg = nullptr;
+  // Column tiles: a tile is ONE j and 64 consecutive i (ar = j, b0 = i0), which is the order the
+  // packed column gin needs. mx is then 3D {Wd, n, n} with box {128, 1, 64}, read at (k, j, i0);
+  // tr must be true, whose pair coordinates (ch, ar, b0) are already exactly that tile.
+  bool colTile = false;
+  GinP gi;
 };
 
 // Defined in goutw90_tu.cu, as gout90's tu_launchGout is: the kernel lives in its own translation
@@ -346,6 +370,14 @@ template <class OT, int KLO, bool SD0, bool HALF, int BK0> struct Seg<OT, KLO, K
 // v1 is single-buffered on purpose. Byte identity with gout90K does not depend on the staging - only
 // on the MMA chain and the order the residual is added - so correctness is settled first and the
 // double buffering gout90K carries is put back afterwards, measured.
+// The consumer-wide barrier. Under GIN a producer warpgroup sits outside the column loop, so a
+// __syncthreads() there would wait for threads that never arrive: the consumers sync among
+// themselves on barrier 15 instead. Without GIN it is the __syncthreads() it always was.
+#define GW_CSYNC()                                                                                   \
+  do {                                                                                               \
+    if constexpr (GIN) asm volatile("barrier.cta.sync 15, %0;\n" :: "n"(RG * 128) : "memory");       \
+    else __syncthreads();                                                                            \
+  } while (0)
 template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1,
           bool BOUS = false, bool NDIV = false, bool STATS = false, bool GIN = false, int GNSLOT = 4>
 __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const __grid_constant__ Params p) {
@@ -366,6 +398,7 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
   if (tid == 0) {
     for (int s = 0; s < RG; ++s) barInit(full + s, 1);
     for (int s = 0; s < (WRES ? 1 : L::NWCOPY); ++s) barInit(wBar + s, 1);
+    if constexpr (GIN) GinRing<LayWG<OT, C, WD, ROWS, RG, STG, GNSLOT, WRES, WBUF, KSP>>(smem).init(RG, 4);   // empty: one arrival a warp
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     if constexpr (WRES) {
       barExpect(wBar, L::WONE);
@@ -378,6 +411,42 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
     }
   }
   __syncthreads();
+  if constexpr (GIN) {
+    static_assert(L::WSHARE && STATS, "goutw90 GIN: the shared weight block (every warpgroup the same trip count) and the moments are both required");
+    using LG = LayWG<OT, C, WD, ROWS, RG, STG, GNSLOT, WRES, WBUF, KSP>;
+    if (wg == RG) {
+      // The producer: every tile row's QKVG weight, NB output blocks of NBLK k blocks, then the
+      // bias block's NBLK, through the ring in the dead tile pool. It waits rBar before each row,
+      // because the ring IS that pool and the consumers are still loading tiles into it until then.
+      asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
+      if ((tid & 127) == 0) {
+        const int stride0 = (int)gridDim.x * RG, f0 = (int)blockIdx.x * RG;
+        const int nRow = f0 < p.tiles ? (p.tiles - f0 + stride0 - 1) / stride0 : 0;   // the consumers' nIterAll
+        GinRing<LG> rg(smem);
+        long long gt = 0;
+        uint32_t rph = 0;
+        for (int kk = 0; kk < nRow; ++kk) {
+          gbWait(rg.rBar, rph & 1); ++rph;
+          for (int b = 0; b <= LG::NB; ++b)
+            for (int kb = 0; kb < L::NBLK; ++kb, ++gt) {
+              const int s = (int)(gt % LG::NSLOT);
+              const long long u = gt / LG::NSLOT;
+              if (u) gbWait(rg.empty + s, (uint32_t)((u - 1) & 1));
+              const uint32_t dst = su(LG::slot(smem, s));
+              if (b == LG::NB) { gbArriveExpect(rg.full + s, 2048u);  gtma3c(dst, &p.gi.tm_wb, rg.full + s, 128 * kb, 0, 0); }
+              else             { gbArriveExpect(rg.full + s, 16384u); gtma3c(dst, &p.gi.tm_w,  rg.full + s, 128 * kb, 128 * b, 0); }
+            }
+        }
+      }
+      return;
+    }
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(LG::MAXNREG) : "memory");
+    {   // the consumers copy the correction table once; phase B's first GW_CSYNC orders it
+      float* hs = LG::hbs(smem);
+      constexpr int NK = LG::NBLK + 1;
+      for (int i = (int)threadIdx.x; i < LG::HBC * NK; i += RG * 128) hs[(i % NK) * LG::HBC + i / NK] = __ldg(p.gi.hb + i);
+    }
+  }
   if constexpr (WRES) barWait(wBar, 0);
 
   const int stride = (int)gridDim.x * RG, first = (int)blockIdx.x * RG + wg;
@@ -395,6 +464,8 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
   uint8_t* sP = st + L::XT;
   uint8_t* sWg = sW + ((WRES || L::WSHARE) ? 0 : wg * L::WONE);  // shared: one block for the CTA
   uint32_t phase = 0, wphase = 0;
+  long long gtc = 0;      // GIN: the consumers' position in the weight ring, continuous across tiles
+  (void)gtc;
 
   for (int k = 0; k < nLoop; ++k) {
     const bool live = !L::WSHARE || (first + k * stride) < p.tiles;
@@ -405,7 +476,8 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
       barExpect(full + wg, L::XT);
 #pragma unroll
       for (int ks = 0; ks < L::KSL; ++ks)
-        tma3(su(st) + ks * XSLAB, &p.mx, full + wg, ks * L::KPS, ar * p.n + b0);
+        if (p.colTile) gtma3c(su(st) + ks * XSLAB, &p.mx, full + wg, ks * L::KPS, ar, b0);
+        else           tma3(su(st) + ks * XSLAB, &p.mx, full + wg, ks * L::KPS, ar * p.n + b0);
     }
     if (live) { barWait(full + wg, phase & 1); ++phase; barSync(1 + wg); }
 
@@ -431,7 +503,7 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
       const bool wreuse = BOUS && L::WSHARE && nbi == 0 && k > 0;
       if constexpr (L::WSHARE && KSP == 1) {  // ONE 128-column block for the whole CTA, per column
         if (!wreuse) {
-          __syncthreads();          // every warpgroup has finished reading the previous block
+          GW_CSYNC();               // every warpgroup has finished reading the previous block
           if (tid == 0) {
             barExpect(wBar, L::WSEG);
 #pragma unroll
@@ -440,7 +512,7 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
           }
           barWait(wBar, wphase & 1); ++wphase;
         }
-        __syncthreads();
+        GW_CSYNC();
         if (!live) continue;        // AFTER both barriers: a dry warpgroup still arrives at each
       } else if constexpr (L::WSHARE) {
         // Split ring: the same 128-column block as above and the same bytes, but issued as KSP
@@ -455,7 +527,7 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
         // barrier. It costs nothing on a retained turn: there is no refill to wait for.
         // (WARP, #8101084096, suggested keeping both syncs on a retained turn anyway, to
         // separate refill cost from barrier cost.)
-        __syncthreads();            // every warpgroup has finished reading the previous block
+        GW_CSYNC();                 // every warpgroup has finished reading the previous block
         if (!wreuse && tid == 0) {
 #pragma unroll
           for (int sg = 0; sg < KSP; ++sg) {
@@ -710,8 +782,8 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
             ghold[2 * nbb] = (uint16_t)w0;
             ghold[2 * nbb + 1] = (uint16_t)w1;
           } else {
-            *reinterpret_cast<uint16_t*>(astg + gswz128(rl, (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w0;
-            *reinterpret_cast<uint16_t*>(astg + gswz128(rl + 8, (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w1;
+            *reinterpret_cast<uint16_t*>(astg + gswz128((uint32_t)gPackSlot((int)rl), (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w0;
+            *reinterpret_cast<uint16_t*>(astg + gswz128((uint32_t)gPackSlot((int)rl + 8), (uint32_t)(8 * nbb + 2 * q))) = (uint16_t)w1;
           }
         }
 #undef GIN_AT
@@ -728,6 +800,293 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
           ss[ix0] = sc0; ss[ix1] = sc1;
         }
       }
+    }
+    // ---- GIN phase B ---------------------------------------------------------------------------
+    // The column gin of this tile, from the e4m3 A blocks phase A staged. For output block b:
+    //   tot = sum_kb sc_kb * (A_kb . W_kb)                    (one wgmma chain per k block)
+    //   v   = 16 * (r * (tot + sum_{kb>=1} (m_kb - m_0) H_kb) + B)
+    // which is ginw90ManyK's accumulator in its own units (its A is 16 * LN(x)), so the stores
+    // below are ManyK's PACK epilogue, unchanged. test_ginproj.cu checked the algebra at 256-512.
+    if constexpr (GIN) {
+      using LG = LayWG<OT, C, WD, ROWS, RG, STG, GNSLOT, WRES, WBUF, KSP>;
+      GinRing<LG> rg(smem);
+      const uint32_t rl = 16 * wiw + g;
+      // the row moments, from the same rounded values the pair store wrote (the STATS sums)
+      float ms0 = gs0, mq0 = gq0, ms1 = gs1, mq1 = gq1;
+#pragma unroll
+      for (int o = 1; o <= 2; o <<= 1) {
+        ms0 += __shfl_xor_sync(0xffffffffu, ms0, o); mq0 += __shfl_xor_sync(0xffffffffu, mq0, o);
+        ms1 += __shfl_xor_sync(0xffffffffu, ms1, o); mq1 += __shfl_xor_sync(0xffffffffu, mq1, o);
+      }
+      const float mu0 = ms0 * (1.f / C), mu1 = ms1 * (1.f / C);
+      const float rs0 = rsqrtf(fmaxf(mq0 * (1.f / C) - mu0 * mu0, 0.f) + 1e-5f);
+      const float rs1 = rsqrtf(fmaxf(mq1 * (1.f / C) - mu1 * mu1, 0.f) + 1e-5f);
+      // This warpgroup's tiles are dead (every load landed, every store was read) ...
+      barSync(1 + wg);
+      if (wiw == 0 && lane == 0) gbArrive(rg.rBar);
+      // ... and every warpgroup's, before the last block's rows go into the pool.
+      GW_CSYNC();
+      const int lastNb = (BOUS && (k & 1)) ? 0 : L::NBLK - 1;
+      uint8_t* lst = smem + LG::LAST_O + wg * ROWS * 128;
+      if (live) {
+#pragma unroll
+        for (int nbb = 0; nbb < 16; ++nbb) {
+          *reinterpret_cast<uint16_t*>(lst + gswz128((uint32_t)gPackSlot((int)rl), (uint32_t)(8 * nbb + 2 * q))) = ghold[2 * nbb];
+          *reinterpret_cast<uint16_t*>(lst + gswz128((uint32_t)gPackSlot((int)rl + 8), (uint32_t)(8 * nbb + 2 * q))) = ghold[2 * nbb + 1];
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      }
+      if (q == 0) { LG::rss(smem)[wg * ROWS + (int)rl] = rs0; LG::rss(smem)[wg * ROWS + (int)rl + 8] = rs1; }
+      barSync(1 + wg);
+      // ManyK's stmatrix V form (LF_GINW90_V_STMATRIX, the shipped one): physical accumulator row r holds key
+      // packRow(r), because phase A staged key k at row packSlot(k). Everything per key is read by key.
+      const int k0 = 16 * wiw + gPackRow(g), k1 = 16 * wiw + gPackRow(g + 8);
+      const float* mm0 = LG::means(smem) + (wg * ROWS + k0) * L::NBLK;
+      const float* mm1 = LG::means(smem) + (wg * ROWS + k1) * L::NBLK;
+      const float* sc0p = LG::scales(smem) + (wg * ROWS + k0) * L::NBLK;
+      const float* sc1p = LG::scales(smem) + (wg * ROWS + k1) * L::NBLK;
+      const float rk0 = LG::rss(smem)[wg * ROWS + k0], rk1 = LG::rss(smem)[wg * ROWS + k1];
+      const float scQ = gScaleOf(p.gi.mxQBits), inv = 1.f / (16.f * scQ);
+      const float invQ = inv * (p.gi.qScaleLog2e * 0.25f), invK = inv * 4.f, invG = inv * 16.f, invV = inv * 0.0625f;
+      const float invB = p.gi.bias ? (1.4426950408889634f / (16.f * gScaleOf(p.gi.mxBBits))) : 0.f;
+      const unsigned nn = (unsigned)p.n, KT = (nn + 63u) / 64u, prow = (unsigned)ar, kt = (unsigned)b0 / 64u;
+      const uint32_t sb_u = su(LG::stage(smem, wg));
+      const bool elect = wiw == 0 && lane == 0;
+      const int mtx = lane >> 3;
+      const int srow = 16 * wiw + gPackRow(lane & 15);
+      const uint32_t sw64 = (uint32_t)((srow >> 1) & 3);
+      const uint32_t aLast = su(lst), aBase = su(LG::aStage(smem, wg));
+#define GIN_A(kb) ((kb) == lastNb ? aLast : aBase + (uint32_t)(((kb) > lastNb ? (kb) - 1 : (kb)) * ROWS * 128))
+      // One scale a row. Phase A scaled each block by its own power of two because the row's later
+      // blocks did not exist yet; now they all do, so shift every block onto the row's largest scale
+      // (exact: a power of two <= 1 in f16, then one e4m3 rounding only where a value goes subnormal)
+      // and the k blocks chain in ONE accumulator, as ManyK's do, with no wait between them.
+      {
+        auto shiftE4 = [](uint32_t w, __half2 f) -> uint32_t {
+          uint32_t lo, hi, r;
+          asm("{.reg .b16 a, b; mov.b32 {a, b}, %2; cvt.rn.f16x2.e4m3x2 %0, a; cvt.rn.f16x2.e4m3x2 %1, b;}" : "=r"(lo), "=r"(hi) : "r"(w));
+          __half2 l = __hmul2(*reinterpret_cast<__half2*>(&lo), f), h = __hmul2(*reinterpret_cast<__half2*>(&hi), f);
+          const uint32_t ul = *reinterpret_cast<uint32_t*>(&l), uh = *reinterpret_cast<uint32_t*>(&h);
+          asm("{.reg .b16 a, b; cvt.rn.satfinite.e4m3x2.f16x2 a, %1; cvt.rn.satfinite.e4m3x2.f16x2 b, %2; mov.b32 %0, {a, b};}" : "=r"(r) : "r"(ul), "r"(uh));
+          return r;
+        };
+        const int t = 32 * wiw + lane, slot = t >> 1, key = gPackRow(slot);
+        float* sp = LG::scales(smem) + (wg * ROWS + key) * L::NBLK;
+        float S = sp[0];
+#pragma unroll
+        for (int kb = 1; kb < L::NBLK; ++kb) S = fmaxf(S, sp[kb]);
+        if (live) {
+#pragma unroll
+          for (int kb = 0; kb < L::NBLK; ++kb) {
+            const float f = sp[kb] / S;
+            if (f != 1.f) {
+              const __half2 f2 = __float2half2_rn(f);
+              const uint32_t a = GIN_A(kb) + (uint32_t)(slot * 128 + 64 * (t & 1));
+#pragma unroll
+              for (int v = 0; v < 4; ++v) {
+                uint32_t w0, w1, w2, w3;
+                asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3) : "r"(a + 16u * v) : "memory");
+                w0 = shiftE4(w0, f2); w1 = shiftE4(w1, f2); w2 = shiftE4(w2, f2); w3 = shiftE4(w3, f2);
+                asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "r"(a + 16u * v), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+              }
+            }
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        }
+        barSync(1 + wg);              // both halves of every row have read the old scales
+        if ((t & 1) == 0) {
+#pragma unroll
+          for (int kb = 0; kb < L::NBLK; ++kb) sp[kb] = S;
+        }
+        barSync(1 + wg);
+      }
+#pragma unroll 1
+      for (int b = 0; b < LG::NB; ++b) {
+        float tot[64];
+        // ping-pong (ManyK's PP order): warpgroup wg issues its chain only after wg-1 has issued
+        // the same block's, so one group's epilogue runs under the other's products. NB is even
+        // (C/32 at C % 64 == 0), so the parity restarts with every tile.
+        static_assert(LG::NB % 2 == 0, "order parity assumes an even block count");
+        gbWait(rg.ord + wg, (uint32_t)(b & 1));
+#pragma unroll
+        for (int kb = 0; kb < L::NBLK; ++kb, ++gtc) {
+          const int s = (int)(gtc % LG::NSLOT);
+          gbWait(rg.full + s, (uint32_t)((gtc / LG::NSLOT) & 1));
+          if (live) {
+            const uint64_t da = desc(GIN_A(kb)), db = desc(su(LG::slot(smem, s)));
+            const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+            wgFence();
+            constexpr bool HT = (C % 128) == 64;
+            if (kb == 0) {
+              if (HT && L::NBLK == 1) Slab<__nv_fp8_e4m3, 0, true, true>::go(tot, alo, ahi, blo, bhi);
+              else                    Slab<__nv_fp8_e4m3, 0, true, false>::go(tot, alo, ahi, blo, bhi);
+            } else {
+              if (HT && kb == L::NBLK - 1) Slab<__nv_fp8_e4m3, 0, false, true>::go(tot, alo, ahi, blo, bhi);
+              else                         Slab<__nv_fp8_e4m3, 0, false, false>::go(tot, alo, ahi, blo, bhi);
+            }
+            wgCommit();
+            if (kb > 0) asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          }
+          if (kb > 0) { __syncwarp(); if (lane == 0) gbArrive(rg.empty + (int)((gtc - 1) % LG::NSLOT)); }
+        }
+        __syncwarp();
+        if (wiw == 0 && lane == 0) gbArrive(rg.ord + (wg + 1) % RG);
+        if (live) { wgWait0(); fenceF(tot); }
+        __syncwarp();
+        if (lane == 0) gbArrive(rg.empty + (int)((gtc - 1) % LG::NSLOT));
+        if (live) {
+          const float S0 = sc0p[0], S1 = sc1p[0];
+#pragma unroll
+          for (int i = 0; i < 16; ++i) { tot[4 * i] *= S0; tot[4 * i + 1] *= S0; tot[4 * i + 2] *= S1; tot[4 * i + 3] *= S1; }
+        }
+        if (!live) continue;
+        const float m00 = mm0[0], m10 = mm1[0];
+#pragma unroll
+        for (int nbb = 0; nbb < 16; ++nbb)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const float* h = LG::hbs(smem) + (128 * b + 8 * nbb + 2 * q + e);
+            float cr0 = 0.f, cr1 = 0.f;
+#pragma unroll
+            for (int kb = 1; kb < L::NBLK; ++kb) {
+              const float hk = h[kb * LG::HBC];
+              cr0 = fmaf(mm0[kb] - m00, hk, cr0);
+              cr1 = fmaf(mm1[kb] - m10, hk, cr1);
+            }
+            const float bc = h[L::NBLK * LG::HBC];
+            tot[4 * nbb + e]     = 16.f * fmaf(rk0, tot[4 * nbb + e] + cr0, bc);
+            tot[4 * nbb + 2 + e] = 16.f * fmaf(rk1, tot[4 * nbb + 2 + e] + cr1, bc);
+          }
+        // ginw90ManyK's epilogue128, K8Q8, PACK and V_STM
+        uint32_t o[2][16];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int col0 = 128 * b + 64 * h, sec = col0 / C, loc0 = col0 - sec * C;
+          if (sec != 2) {
+            const float sc = (sec == 0) ? invQ : (sec == 1 ? invK : invG);
+            const bool gate = (sec == 3) && (p.gi.qb != nullptr);
+#pragma unroll
+            for (int c = 0; c < 8; c += 2) {
+              const int cc = 8 * h + c;
+              float e0 = 0.f, e1 = 0.f, e2 = 0.f, e3 = 0.f;
+              if (gate) {
+                const float4 bv = __ldg(reinterpret_cast<const float4*>(p.gi.qb + loc0 + 8 * c + 4 * q));
+                e0 = bv.x * 16.f; e1 = bv.y * 16.f; e2 = bv.z * 16.f; e3 = bv.w * 16.f;
+              }
+              const uint32_t eA0 = gcvt_e4x2(fmaf(tot[4 * cc], sc, e0), fmaf(tot[4 * cc + 1], sc, e1));
+              const uint32_t eB0 = gcvt_e4x2(fmaf(tot[4 * cc + 2], sc, e0), fmaf(tot[4 * cc + 3], sc, e1));
+              const uint32_t eA1 = gcvt_e4x2(fmaf(tot[4 * (cc + 1)], sc, e2), fmaf(tot[4 * (cc + 1) + 1], sc, e3));
+              const uint32_t eB1 = gcvt_e4x2(fmaf(tot[4 * (cc + 1) + 2], sc, e2), fmaf(tot[4 * (cc + 1) + 3], sc, e3));
+              o[h][c] = eA0 | (eA1 << 16);
+              o[h][c + 1] = eB0 | (eB1 << 16);
+            }
+          } else {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) o[h][c] = gPackV(tot + 4 * (8 * h + c), invV, g);
+          }
+        }
+        if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        barSync(1 + wg);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int sec = (128 * b + 64 * h) / C;
+          const uint32_t sb = sb_u + (uint32_t)(h * 8192);
+          if (sec != 2) {
+#pragma unroll
+            for (int c2 = 0; c2 < 2; ++c2) {
+              const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
+              const uint32_t at = sec == 1 ? (uint32_t)c2 * 2048u + (uint32_t)srow * 32u + (((uint32_t)(mtx >> 1) ^ (((uint32_t)srow >> 2) & 1u)) << 4)
+                                           : (uint32_t)srow * 64u + ((gran ^ sw64) << 4);
+              gstsm_x4(sb + at, o[h][4 * c2], o[h][4 * c2 + 1], o[h][4 * c2 + 2], o[h][4 * c2 + 3]);
+            }
+          } else {
+            gStoreV(sb, wiw, lane, o[h]);
+          }
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + wg);
+        if (elect && prow < nn) {
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const int col0 = 128 * b + 64 * h, sec = col0 / C, loc0 = col0 - sec * C;
+            const uint32_t sb = sb_u + (uint32_t)(h * 8192);
+            if (sec == 1) {
+              const uint64_t d = (uint64_t)(p.gi.kvPack + (((size_t)(prow >> 2) * KT + kt) * p.gi.heads + (loc0 >> 5)) * 16384u + (prow & 3u) * 2048u);
+              gbulk_store(d, sb, 2048u);
+              gbulk_store(d + 16384u, sb + 2048u, 2048u);
+            } else if (sec == 2) {
+              gtma_store3(&p.gi.tm_vt, sb, (int)((prow & 3u) * 128u), 0, (int)(((prow >> 2) * KT + kt) * (unsigned)p.gi.heads) + (loc0 >> 5));
+            } else {
+              gtma_store3(&p.gi.tm_o8, sb, (sec == 0 ? 0 : C) + loc0, (int)(kt * 64u), (int)prow);
+            }
+          }
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+      }
+      // The 16-wide pair-bias projection: the same A blocks against the bias weight's NBLK blocks.
+      {
+        float tot[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot[i] = 0.f;
+#pragma unroll 1
+        for (int kb = 0; kb < L::NBLK; ++kb, ++gtc) {
+          const int s = (int)(gtc % LG::NSLOT);
+          gbWait(rg.full + s, (uint32_t)((gtc / LG::NSLOT) & 1));
+          if (live) {
+            float acc[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = 0.f;
+            const uint64_t da = desc(GIN_A(kb)), db = desc(su(LG::slot(smem, s)));
+            const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+            wgFence();
+            gmma16<0, 0>(acc, alo, ahi, blo, bhi, 0u);
+            gmma16<32, 32>(acc, alo, ahi, blo, bhi, 1u);
+            gmma16<64, 64>(acc, alo, ahi, blo, bhi, 1u);
+            gmma16<96, 96>(acc, alo, ahi, blo, bhi, 1u);
+            wgCommit();
+            wgWait0();
+            fenceF(acc);
+            const float c0 = sc0p[kb], c1 = sc1p[kb];
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+              tot[4 * c]     = fmaf(c0, acc[4 * c],     tot[4 * c]);
+              tot[4 * c + 1] = fmaf(c0, acc[4 * c + 1], tot[4 * c + 1]);
+              tot[4 * c + 2] = fmaf(c1, acc[4 * c + 2], tot[4 * c + 2]);
+              tot[4 * c + 3] = fmaf(c1, acc[4 * c + 3], tot[4 * c + 3]);
+            }
+          }
+          __syncwarp();
+          if (lane == 0) gbArrive(rg.empty + s);
+        }
+        if (live && p.gi.bias) {
+#pragma unroll
+          for (int rr = 0; rr < 2; ++rr) {
+            const unsigned tok = kt * 64u + (unsigned)(rr ? k1 : k0);
+            if (tok >= nn || prow >= nn) continue;
+            const float* mr = rr ? mm1 : mm0;
+            const float rsr = rr ? rk1 : rk0;
+            // ginw90's storeBias16 with tr = true: a = tok, b_ = prow
+            const size_t ii = p.gi.swap ? prow : tok, jj = p.gi.swap ? tok : prow;
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+#pragma unroll
+              for (int e = 0; e < 2; ++e) {
+                const int hh = 8 * c + 2 * q + e;
+                if (hh < p.gi.heads) {
+                  const float* h = LG::hbs(smem) + (LG::NQ + hh);
+                  float cr = 0.f;
+#pragma unroll
+                  for (int kb = 1; kb < L::NBLK; ++kb) cr = fmaf(mr[kb] - mr[0], h[kb * LG::HBC], cr);
+                  const float v = 16.f * fmaf(rsr, tot[4 * c + 2 * rr + e] + cr, h[L::NBLK * LG::HBC]);
+                  p.gi.bias[((size_t)hh * nn + ii) * p.gi.stride + jj] = __float2half(invB * v);
+                }
+              }
+          }
+        }
+      }
+#undef GIN_A
+      // nothing of this tile may be overwritten by the next one's loads until every warpgroup is done
+      GW_CSYNC();
     }
     // The four lanes of a row hold quarters of its channels; one butterfly over 2 lanes makes the
     // sums whole. `live` matters: with WSHARE a dry warpgroup still runs every barrier with t = 0,

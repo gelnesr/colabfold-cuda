@@ -206,8 +206,8 @@ struct LayWG {
   //
   // NBLK + 1, not NBLK: the bias block is a separate reduction over all C, not one of the
   // per-block column sums.
-  static constexpr int HB_PER = (NBLK + 1) * 128 * 4;
-  static constexpr int HB     = GNSLOT * HB_PER;
+  static constexpr int NQ = 4 * C, NB = NQ / 128;   // the column gin's QKVG output: NB blocks of 128
+  static constexpr int STB    = RG * 2 * 8192;      // the epilogue's two 8 KB staging buffers, a warpgroup
   static constexpr int MEANS  = RG * ROWS * NBLK * 4;           // per-row, per-block mean m_b
   // ... and the per-row, per-block power-of-two scale that the drain multiplies back in. These
   // live in shared memory rather than in registers for one specific reason: they are indexed by
@@ -220,11 +220,17 @@ struct LayWG {
   // bulk copy needs, because A is an MMA operand read through a swizzled descriptor and the whole
   // smem block is declared __align__(1024) precisely so its TMA destinations inherit that.
   static constexpr int A_O    = (B::SMEM + 1023) & ~1023;
-  static constexpr int G_O    = A_O + ASZ;                      // streamed H/B
-  static constexpr int M_O    = G_O + HB;
+  static constexpr int ST_O   = A_O + ASZ;
+  static constexpr int M_O    = ST_O + STB;
   static constexpr int S_O    = M_O + MEANS;
-  static constexpr int GBAR_O = S_O + SCALES;
-  static constexpr int SMEM   = GBAR_O + (2 * GNSLOT + 2) * 8;
+  static constexpr int RS_O   = S_O + SCALES;              // per-key 1/sigma, RG * ROWS floats
+  static constexpr int GBAR_O = RS_O + RG * ROWS * 4;
+  // the mean-correction table, held for the whole kernel: [NBLK + 1][NQ + 16] floats, transposed
+  // from launchGinHB's [NQ + 16][NBLK + 1] so a thread's two adjacent columns are one 8-byte load
+  static constexpr int HBC    = NQ + 16;
+  static constexpr int HBS_O  = (GBAR_O + (2 * GNSLOT + 2 + 4) * 8 + 15) & ~15;
+  static constexpr int SMEM   = HBS_O + HBC * (NBLK + 1) * 4;
+  static __device__ __forceinline__ float* hbs(unsigned char* smem) { return (float*)(smem + HBS_O); }
   static constexpr int NTHR   = B::NTHR + 128;        // + the TMA producer warpgroup
 
   // ASZ is RG*ROWS*(CP-128) with CP a multiple of 128, so it is a multiple of 64*128 = 8,192 and
@@ -290,14 +296,15 @@ struct LayWG {
     return smem + i * GSLOT;
   }
   // The H and B columns riding with slot i: (NBLK-1) blocks of H then one of B, 128 floats each.
-  static __device__ __forceinline__ float* hb(unsigned char* smem, int i) {
-    return (float*)(smem + G_O + i * HB_PER);
+  static __device__ __forceinline__ unsigned char* stage(unsigned char* smem, int wg) {
+    return smem + ST_O + wg * 2 * 8192;
   }
   // Row means, [wg*ROWS + r] * NBLK + b.
   static __device__ __forceinline__ float* means(unsigned char* smem) {
     return (float*)(smem + M_O);
   }
   // Row scales, same indexing as means: [wg*ROWS + r] * NBLK + b.
+  static __device__ __forceinline__ float* rss(unsigned char* smem) { return (float*)(smem + RS_O); }
   static __device__ __forceinline__ float* scales(unsigned char* smem) {
     return (float*)(smem + S_O);
   }
@@ -426,23 +433,77 @@ __device__ __forceinline__ void gbArrive(uint64_t* b) {
 // A consumer never calls into the producer path and vice versa; every barrier below has its
 // arrival sites and its wait sites gated by the SAME condition, which is the invariant to check
 // when this is next changed.
+// A three-coordinate TMA load: the column-tiled gathered read, box {128, 1, 64} at (k, j, i0).
+__device__ __forceinline__ void gtma3c(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+               :: "r"(dst), "l"(m), "r"((uint32_t)__cvta_generic_to_shared(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+// ginw90's scaleOf, which both weight packs use: 2^floor(log2(448 / max|W|)).
+__device__ __forceinline__ float gScaleOf(const unsigned* bits) {
+  const float mx = __uint_as_float(__ldg(bits));
+  return mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+}
+// m64n16k32 e4m3 for the 16-wide pair-bias projection (ginw90's mma16s8, written out here).
+template <int OA, int OB>
+__device__ __forceinline__ void gmma16(float (&d)[8], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi, uint32_t sd) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  asm volatile(
+    "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\n.reg .pred p;\nsetp.ne.u32 p, %12, 0;\n"
+    "add.u32 la, %8, %13;\nadd.u32 lb, %10, %14;\nmov.b64 da, {la, %9};\nmov.b64 db, {lb, %11};\n"
+    "wgmma.mma_async.sync.aligned.m64n16k32.f32.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7}, da, db, p, 1, 1;\n}\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+    : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "r"(sd), "n"(OA >> 4), "n"(OB >> 4));
+#endif
+}
+__device__ __forceinline__ void gstsm_x4(uint32_t a, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(a), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+}
+__device__ __forceinline__ void gbulk_store(uint64_t d, uint32_t s, uint32_t bytes) {
+  asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n" :: "l"(d), "r"(s), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void gtma_store3(const CUtensorMap* tm, uint32_t src, int c0, int c1, int c2) {
+  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+               :: "l"(tm), "r"(src), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+
+// ginw90's stmatrix V form: key k sits at tile row packSlot(k), so accumulator row r is key packRow(r),
+// and packV/storeV write V transposed with one stmatrix.trans. Copied, not re-derived.
+__device__ __forceinline__ int gPackRow(int r) { return (r & ~9) | ((r & 1) << 3) | ((r ^ (r >> 3)) & 1); }
+__device__ __forceinline__ int gPackSlot(int r) { return (r & ~9) | ((r >> 3) & 1) | (((r << 3) ^ r) & 8); }
+__device__ __forceinline__ uint32_t gPackV(const float* a, float scale, int g) {
+  const uint32_t lo = gcvt_e4x2(a[0] * scale, a[1] * scale);
+  const uint32_t hi = gcvt_e4x2(a[2] * scale, a[3] * scale);
+  return __byte_perm(lo | (hi << 16), 0u, (g & 1) ? 0x1302u : 0x3120u);
+}
+__device__ __forceinline__ void gStoreV(uint32_t sb, int wiw, int lane, const uint32_t* v) {
+  const uint32_t at = sb + lane * 64u + ((wiw ^ ((lane >> 1) & 3)) << 4);
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const uint32_t* x = v + 4 * h;
+    asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                 :: "r"(at + h * 2048u), "r"(x[0]), "r"(x[1]), "r"(x[2]), "r"(x[3]) : "memory");
+  }
+}
+
 template <class L>
 struct GinRing {
   static constexpr int NSLOT = L::NSLOT;
-  uint64_t *full, *empty, *rBar, *xBar;
+  uint64_t *full, *empty, *rBar, *xBar, *ord;
 
   __device__ __forceinline__ explicit GinRing(unsigned char* smem)
       : full(reinterpret_cast<uint64_t*>(smem + L::GBAR_O)),
-        empty(full + NSLOT), rBar(empty + NSLOT), xBar(rBar + 1) {}
+        empty(full + NSLOT), rBar(empty + NSLOT), xBar(rBar + 1), ord(xBar + 1) {}
 
   // tid == 0 only, before the __syncthreads that publishes the init.
-  __device__ __forceinline__ void init(int RG) const {
+  __device__ __forceinline__ void init(int RG, int perWg = 1) const {
 #pragma unroll
     for (int s = 0; s < NSLOT; ++s) gbInit(full + s, 1);     // one TMA completes it
 #pragma unroll
-    for (int s = 0; s < NSLOT; ++s) gbInit(empty + s, RG);   // one arrival per consumer
+    for (int s = 0; s < NSLOT; ++s) gbInit(empty + s, RG * perWg);   // one arrival per consumer
     gbInit(rBar, RG);
     gbInit(xBar, RG);
+    for (int w = 0; w < RG; ++w) gbInit(ord + w, 1);   // one arrival: the previous warpgroup has issued
+    gbArrive(ord);                                      // warpgroup 0 goes first
   }
 };
 
@@ -469,4 +530,42 @@ __device__ __forceinline__ void ginProduce(unsigned char* smem, const GinRing<L>
   }
 }
 
+// The per-layer centring terms, in the packed weight's own units and row order (the pack permutes
+// output rows only, never k, so a k-block sum is read straight off a packed row). Row n gets
+//   hb[n][b] = G_b[n] - (n_b / C) * G[n]   for b < NBLK, with G_b[n] = sum_{k in b} gamma_k w8[n][k]
+//   hb[n][NBLK] = sum_k beta_k w8[n][k]
+// so the column gin's output is r * (tot + sum_{b>=1} (m_b - m_0) hb[n][b]) + hb[n][NBLK], times 16.
+#if defined(LF_GOUTW90_TU)
+__global__ void ginHBK(const uint8_t* __restrict__ w8, int rows, int C, int nblk, const float* __restrict__ gm,
+                       const float* __restrict__ bt, float* __restrict__ hb) {
+  const int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5), lane = (int)(threadIdx.x & 31);
+  if (row >= rows) return;
+  const uint8_t* r = w8 + (size_t)row * C;
+  float G0 = 0.f, G1 = 0.f, G2 = 0.f, G3 = 0.f, Bs = 0.f;
+  for (int k = lane; k < C; k += 32) {
+    __nv_fp8_e4m3 e; e.__x = r[k];
+    const float w = (float)e, gw = gm[k] * w;
+    const int b = k >> 7;
+    if (b == 0) G0 += gw; else if (b == 1) G1 += gw; else if (b == 2) G2 += gw; else G3 += gw;
+    Bs = fmaf(bt[k], w, Bs);
+  }
+  for (int o = 16; o; o >>= 1) {
+    G0 += __shfl_xor_sync(0xffffffffu, G0, o); G1 += __shfl_xor_sync(0xffffffffu, G1, o);
+    G2 += __shfl_xor_sync(0xffffffffu, G2, o); G3 += __shfl_xor_sync(0xffffffffu, G3, o);
+    Bs += __shfl_xor_sync(0xffffffffu, Bs, o);
+  }
+  if (lane == 0) {
+    const float Gb[4] = {G0, G1, G2, G3}, Gt = G0 + G1 + G2 + G3;
+    for (int b = 0; b < nblk; ++b) {
+      const int nb = (C - 128 * b) < 128 ? (C - 128 * b) : 128;
+      hb[(size_t)row * (nblk + 1) + b] = Gb[b] - ((float)nb / (float)C) * Gt;
+    }
+    hb[(size_t)row * (nblk + 1) + nblk] = Bs;
+  }
+}
+inline void launchGinHB(const uint8_t* w8, int rows, int C, const float* gm, const float* bt, float* hb, cudaStream_t st) {
+  const int nblk = (C + 127) / 128;
+  ginHBK<<<(rows * 32 + 255) / 256, 256, 0, st>>>(w8, rows, C, nblk, gm, bt, hb);
+}
+#endif
 }  // namespace goutw90
