@@ -657,6 +657,10 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
       // live half (max 63) and nbb >= 8 exactly the dead one (min 64): the test is on nbb alone,
       // uniform across the warp.
       const bool otail = (L::CP > C) && nb == L::NBLK - 1;
+      // GIN: the pairs just stored, and this block's row sums, kept for phase A (same rounded
+      // values, same order as reading sP back, so the packing is bit-identical and skips 64 LDS)
+      [[maybe_unused]] uint32_t gy[32];
+      [[maybe_unused]] float gb0 = 0.f, gb1 = 0.f;
 #pragma unroll
       for (int nbb = 0; nbb < 16; ++nbb) {
         const float2 b = (otail && nbb >= 8) ? make_float2(0.f, 0.f)
@@ -668,6 +672,7 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
         const uint32_t y1 = packB(bflo(x1) + (acc[4 * nbb + 2] * al + b.x), bfhi(x1) + (acc[4 * nbb + 3] * al + b.y));
         *r0 = y0;
         *r1 = y1;
+        if constexpr (GIN) { gy[2 * nbb] = y0; gy[2 * nbb + 1] = y1; }
         // Taken from the ROUNDED values that are actually stored, inside the expression that stores
         // them, so whatever a given arm writes is what gets summed. That makes the moments correct
         // independently of WB, KP, NDIV and BOUS. The dead half of a padded tail block is excluded
@@ -676,6 +681,7 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
           const float a0 = bflo(y0), c0 = bfhi(y0), a1 = bflo(y1), c1 = bfhi(y1);
           gs0 += a0 + c0; gq0 = fmaf(a0, a0, fmaf(c0, c0, gq0));
           gs1 += a1 + c1; gq1 = fmaf(a1, a1, fmaf(c1, c1, gq1));
+          if constexpr (GIN) { gb0 += a0 + c0; gb1 += a1 + c1; }
         }
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -711,15 +717,7 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
         // Pass 1: this block's row sums. The four lanes sharing a g hold the row's 128 columns,
         // so one butterfly over q (xor 1 and 2) makes each sum whole -- the same reduction the
         // STATS block above uses, for the same reason.
-        float b0s = 0.f, b1s = 0.f;
-#pragma unroll
-        for (int nbb = 0; nbb < 16; ++nbb) {
-          if (otail && nbb >= 8) continue;
-          const uint32_t* rp = GIN_AT(nbb);
-          const uint32_t x0 = *rp, x1 = *(rp + 8 * 128 / 4);
-          b0s += bflo(x0) + bfhi(x0);
-          b1s += bflo(x1) + bfhi(x1);
-        }
+        float b0s = gb0, b1s = gb1;   // (summed in the epilogue loop, from the stored values)
 #pragma unroll
         for (int o = 1; o <= 2; o <<= 1) {
           b0s += __shfl_xor_sync(0xffffffffu, b0s, o);
@@ -732,13 +730,16 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
         // buys RANGE, not precision, because e4m3 has an exponent field. A flat block gives
         // mx == 0; its scale is 1 and its packed rows are zeros, and the block still reaches the
         // answer through m_b H_b in the epilogue. That is KITE's cancellation case.
+        float2 gv[16];
+#pragma unroll
+        for (int nbb = 0; nbb < 16; ++nbb)
+          gv[nbb] = (otail && nbb >= 8) ? make_float2(0.f, 0.f) : __ldg(reinterpret_cast<const float2*>(gam + 8 * nbb + 2 * q));
         float x0m = 0.f, x1m = 0.f;
 #pragma unroll
         for (int nbb = 0; nbb < 16; ++nbb) {
           if (otail && nbb >= 8) continue;
-          const uint32_t* rp = GIN_AT(nbb);
-          const uint32_t x0 = *rp, x1 = *(rp + 8 * 128 / 4);
-          const float g0 = gam[8 * nbb + 2 * q], g1 = gam[8 * nbb + 2 * q + 1];
+          const uint32_t x0 = gy[2 * nbb], x1 = gy[2 * nbb + 1];
+          const float g0 = gv[nbb].x, g1 = gv[nbb].y;
           x0m = fmaxf(x0m, fmaxf(fabsf((bflo(x0) - m0) * g0), fabsf((bfhi(x0) - m0) * g1)));
           x1m = fmaxf(x1m, fmaxf(fabsf((bflo(x1) - m1) * g0), fabsf((bfhi(x1) - m1) * g1)));
         }
@@ -772,9 +773,8 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
         for (int nbb = 0; nbb < 16; ++nbb) {
           uint32_t w0 = 0, w1 = 0;
           if (!(otail && nbb >= 8)) {
-            const uint32_t* rp = GIN_AT(nbb);
-            const uint32_t x0 = *rp, x1 = *(rp + 8 * 128 / 4);
-            const float g0 = gam[8 * nbb + 2 * q], g1 = gam[8 * nbb + 2 * q + 1];
+            const uint32_t x0 = gy[2 * nbb], x1 = gy[2 * nbb + 1];
+            const float g0 = gv[nbb].x, g1 = gv[nbb].y;
             w0 = gcvt_e4x2((bflo(x0) - m0) * g0 * i0, (bfhi(x0) - m0) * g1 * i0);
             w1 = gcvt_e4x2((bflo(x1) - m1) * g0 * i1, (bfhi(x1) - m1) * g1 * i1);
           }
@@ -797,7 +797,8 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
           float* mm = LG::means(smem);
           mm[ix0] = m0;  mm[ix1] = m1;
           float* ss = LG::scales(smem);
-          ss[ix0] = sc0; ss[ix1] = sc1;
+          // a zero block records scale 0, not its divisor's 1, so it cannot set the row scale (WARP #8134324741)
+          ss[ix0] = x0m > 0.f ? sc0 : 0.f; ss[ix1] = x1m > 0.f ? sc1 : 0.f;
         }
       }
     }
@@ -872,14 +873,15 @@ __global__ void __launch_bounds__((GIN ? (RG + 1) : RG) * 128, 1) goutw90K(const
         };
         const int t = 32 * wiw + lane, slot = t >> 1, key = gPackRow(slot);
         float* sp = LG::scales(smem) + (wg * ROWS + key) * L::NBLK;
-        float S = sp[0];
+        float S = 0.f;
 #pragma unroll
-        for (int kb = 1; kb < L::NBLK; ++kb) S = fmaxf(S, sp[kb]);
+        for (int kb = 0; kb < L::NBLK; ++kb) S = fmaxf(S, sp[kb]);   // (zero blocks record 0)
+        if (S == 0.f) S = 1.f;                                         // the whole row is zero
         if (live) {
 #pragma unroll
           for (int kb = 0; kb < L::NBLK; ++kb) {
             const float f = sp[kb] / S;
-            if (f != 1.f) {
+            if (f != 1.f && sp[kb] > 0.f) {   // (a zero block is already all zero codes)
               const __half2 f2 = __float2half2_rn(f);
               const uint32_t a = GIN_A(kb) + (uint32_t)(slot * 128 + 64 * (t & 1));
 #pragma unroll

@@ -226,8 +226,13 @@ static int run(int n, int sms) {
   auto gk4 = goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, 4, 1, false, WBUF, KSP, BOUS, true, false, false>;
   CK(cudaFuncSetAttribute(gk4, cudaFuncAttributeMaxDynamicSharedMemorySize, L4::SMEM));
   const unsigned grid4 = (unsigned)std::min((p0.tiles + 3) / 4, sms);
+  // KITE's layout control: phase A exactly as the fused kernel runs it (column gathers, tr, STATS),
+  // with no phase B, so the gathered read and the moments are not charged to the gin
+  auto gkc = goutw90::goutw90K<__nv_fp8_e4m3, C, WD, 64, RG, 1, false, WBUF, KSP, BOUS, true, true, false>;
+  CK(cudaFuncSetAttribute(gkc, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM));
+  goutw90::Params pc = p1;
   cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
-  std::vector<float> t0, t1, ta, tb, t4;
+  std::vector<float> t0, t1, ta, tb, t4, tc;
   auto tm = [&](std::vector<float>& v, auto&& f) { float ms; CK(cudaEventRecord(e0, st)); f(); CK(cudaEventRecord(e1, st)); CK(cudaEventSynchronize(e1)); cudaEventElapsedTime(&ms, e0, e1); v.push_back(ms); };
   for (int r = 0; r < 11; ++r) {
     tm(t0, [&] { gk0<<<grid0, L::NTHR, L::SMEM, st>>>(p0); ginw90::launchE4_ManyTU(C, gridG, true, gp, st); });
@@ -235,11 +240,13 @@ static int run(int n, int sms) {
     tm(ta, [&] { gk0<<<grid0, L::NTHR, L::SMEM, st>>>(p0); });
     tm(t4, [&] { gk4<<<grid4, L4::NTHR, L4::SMEM, st>>>(p0); });
     tm(tb, [&] { ginw90::launchE4_ManyTU(C, gridG, true, gp, st); });
+    tm(tc, [&] { gkc<<<grid0, L::NTHR, L::SMEM, st>>>(pc); });
   }
-  for (auto* v : {&t0, &t1, &ta, &tb, &t4}) std::sort(v->begin(), v->end());
+  for (auto* v : {&t0, &t1, &ta, &tb, &t4, &tc}) std::sort(v->begin(), v->end());
   printf("  time     gout(RG=%d)+gin %.3f ms   fused %.3f ms   %+.1f%%\n", RG, t0[5], t1[5], 100.0 * (t1[5] / t0[5] - 1));
   printf("  parts    gout RG=%d %.3f   gout RG=4 %.3f   gin %.3f   ->  shipped pair %.3f ms, fused vs shipped %+.1f%%\n",
          RG, ta[5], t4[5], tb[5], t4[5] + tb[5], 100.0 * (t1[5] / (t4[5] + tb[5]) - 1));
+  printf("  control  gout RG=%d with the fused kernel's gathers, tr, STATS, no GIN: %.3f ms  ->  phase B alone ~%.3f ms (ManyK %.3f)\n", RG, tc[5], t1[5] - tc[5], tb[5]);
   {  // padding must at least be finite: the consumer masks those keys, but 0 * NaN is NaN
     std::vector<uint8_t> b(kv); CK(cudaMemcpy(b.data(), out[1] + qg, kv, cudaMemcpyDeviceToHost));
     size_t nanc = 0; for (auto c : b) nanc += (c & 0x7f) == 0x7f;
