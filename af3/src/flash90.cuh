@@ -215,9 +215,24 @@ inline void spDynPrepare() {
   const int err = spDynPool().prepare(ops, STREAM);
   if (err != CudaSpDynOps::SUCCESS) spDynFail("flash90: spDynTicket prepare failed", err);
 }
+// (genie) Work-stealing pays only where key-tile density is low enough that tiles-kept
+// varies widely across the query tiles of one item; where every query tile carries
+// similar work the atomic ticket is pure overhead.  Measured on OB0 8-bit --spatt,
+// H100 SXM, 4 ABBA-mirrored pairs a length (20 pairs), mean of warm calls 2 and 3:
+//   n     600      800     1000    | 1200     1400
+//   kept  54.9%    40.0%   36.9%   | 33.9%    29.1%
+//   dyn   +0.328%  +0.205% +0.111% | -0.065%  -0.172%
+// Monotone in n, sign flips between 1000 and 1200, so arming it everywhere is a NET
+// LOSS over Bench7.  Density is the real variable but is not known host-side at arm
+// time, so gate on n as its proxy; AF3_FL_SP_DYN_MINN retunes without a rebuild.
+inline int spDynMinN() {
+  static const int v = getenv("AF3_FL_SP_DYN_MINN") ? atoi(getenv("AF3_FL_SP_DYN_MINN")) : 1100;
+  return v;
+}
 inline void spDynArm(Params& ps, bool is8) {
   ps.spDynTicket = nullptr;
   if (!spDynEnabled()) return;
+  if (ps.n < spDynMinN()) return;
   if ((trunkPdlMask(is8, ps.n) & (1 << 3)) != 0) return;
   CudaSpDynOps ops;
   uint32_t* tk = nullptr;
