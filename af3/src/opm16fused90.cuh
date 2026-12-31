@@ -787,6 +787,9 @@ struct Params8 {
   int n, Sp, tilesI, tilesJ, tiles;
   float pScale, up;
   bool after;
+  // (GENIE, AF3_OPM_LNH: the next MSA attention's pair LayerNorm + head logits off the z this epilogue writes, in
+  // lnNormHeadsK's arithmetic - lnhOut null: off)
+  const float* lnhS; const float* lnhO; const __half* lnhW; float* lnhOut; int lnhHeads;
 };
 
 struct Lay8_3 {
@@ -1043,6 +1046,7 @@ __device__ __forceinline__ void opm8Fused3WgBody(const Params8& p, float* const 
     const float n1 = ok1 ? __ldg(p.norm + (size_t)i1 * p.n + j1) : 0.f;
     const float inv0 = 1.f / (p.after ? fmaxf(n0, 1.f) : (1e-3f + n0));
     const float inv1 = 1.f / (p.after ? fmaxf(n1, 1.f) : (1e-3f + n1));
+    zs::T2 zr0[16], zr1[16];
     if (ok0) {
       zs::T* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
 #pragma unroll
@@ -1054,10 +1058,15 @@ __device__ __forceinline__ void opm8Fused3WgBody(const Params8& p, float* const 
         float v0 = p.after ? (outScale * accOut[nb * 4 + 0] * inv0 + bv.x) : ((bv.x + outScale * accOut[nb * 4 + 0]) * inv0);
         float v1 = p.after ? (outScale * accOut[nb * 4 + 1] * inv0 + bv.y) : ((bv.y + outScale * accOut[nb * 4 + 1]) * inv0);
         const zs::T2 res = zs::pk2(cf.x + v0, cf.y + v1);
+        zr0[nb] = res;
         bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
         *reinterpret_cast<zs::T2*>(dst + col) = res;
         if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i0 * p.n + j0) * C + col) = make_float2(v0, v1);
       }
+    }
+    else {
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) zr0[nb] = zs::pk2(0.f, 0.f);
     }
     if (ok1) {
       zs::T* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
@@ -1070,9 +1079,90 @@ __device__ __forceinline__ void opm8Fused3WgBody(const Params8& p, float* const 
         float v2 = p.after ? (outScale * accOut[nb * 4 + 2] * inv1 + bv.x) : ((bv.x + outScale * accOut[nb * 4 + 2]) * inv1);
         float v3 = p.after ? (outScale * accOut[nb * 4 + 3] * inv1 + bv.y) : ((bv.y + outScale * accOut[nb * 4 + 3]) * inv1);
         const zs::T2 res = zs::pk2(cf.x + v2, cf.y + v3);
+        zr1[nb] = res;
         bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
         *reinterpret_cast<zs::T2*>(dst + col) = res;
         if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i1 * p.n + j1) * C + col) = make_float2(v2, v3);
+      }
+    }
+    else {
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) zr1[nb] = zs::pk2(0.f, 0.f);
+    }
+    if (p.lnhOut) {
+      // lnNormHeadsK<128>'s lane L holds channels L + 32k; here channel nb*8 + 2*tig + e, so logical lane 8*(nb%4) + 2*tig + e,
+      // k = nb/4: the same per-lane sums in the same order, the XOR tree 16,8 local (r^2, r^1), 4,2 over tig, 1 local (WARP)
+      float mean[2], rstd[2];
+#pragma unroll
+      for (int rr = 0; rr < 2; ++rr) {
+        float s[4][2], ss[4][2];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          float a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            const float2 f = zs::up2(rr ? zr1[r + 4 * k] : zr0[r + 4 * k]);
+            a0 += f.x; b0 += f.x * f.x;
+            a1 += f.y; b1 += f.y * f.y;
+          }
+          s[r][0] = a0; s[r][1] = a1; ss[r][0] = b0; ss[r][1] = b1;
+        }
+        float S[2], SS[2];
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const float s02 = s[0][e] + s[2][e], s13 = s[1][e] + s[3][e];
+          const float q02 = ss[0][e] + ss[2][e], q13 = ss[1][e] + ss[3][e];
+          float a = s02 + s13, b = q02 + q13;
+          a += __shfl_xor_sync(~0u, a, 2); b += __shfl_xor_sync(~0u, b, 2);
+          a += __shfl_xor_sync(~0u, a, 1); b += __shfl_xor_sync(~0u, b, 1);
+          S[e] = a; SS[e] = b;
+        }
+        const float st = S[0] + S[1], sst = SS[0] + SS[1];
+        mean[rr] = st / 128;
+        rstd[rr] = rsqrtf(fmaxf(sst / 128 - mean[rr] * mean[rr], 0.f) + 1e-5f);
+      }
+      auto hvPair = [&](int nb, uint32_t& r0, uint32_t& r1) {
+        const float2 sc = __ldg(reinterpret_cast<const float2*>(p.lnhS + nb * 8 + tig * 2));
+        const float2 of = __ldg(reinterpret_cast<const float2*>(p.lnhO + nb * 8 + tig * 2));
+        const float2 f0 = zs::up2(zr0[nb]), f1 = zs::up2(zr1[nb]);
+        const half h00 = __float2half((f0.x - mean[0]) * rstd[0] * sc.x + of.x);
+        const half h01 = __float2half((f0.y - mean[0]) * rstd[0] * sc.y + of.y);
+        const half h10 = __float2half((f1.x - mean[1]) * rstd[1] * sc.x + of.x);
+        const half h11 = __float2half((f1.y - mean[1]) * rstd[1] * sc.y + of.y);
+        r0 = (uint32_t)__half_as_ushort(h00) | ((uint32_t)__half_as_ushort(h01) << 16);
+        r1 = (uint32_t)__half_as_ushort(h10) | ((uint32_t)__half_as_ushort(h11) << 16);
+      };
+      const unsigned short* Wu = reinterpret_cast<const unsigned short*>(p.lnhW);
+      const int NT = p.lnhHeads > 8 ? 2 : 1;
+      float acc[2][4] = {};
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        uint32_t a0, a1, a2, a3;
+        hvPair(2 * ks, a0, a1); hvPair(2 * ks + 1, a2, a3);
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+          if (nt >= NT) break;
+          const int kb = ks * 16 + tig * 2, nc = nt * 8 + g;
+          const uint32_t b0 = (uint32_t)__ldg(Wu + kb * 16 + nc) | ((uint32_t)__ldg(Wu + (kb + 1) * 16 + nc) << 16);
+          const uint32_t b1 = (uint32_t)__ldg(Wu + (kb + 8) * 16 + nc) | ((uint32_t)__ldg(Wu + (kb + 9) * 16 + nc) << 16);
+          asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                       : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+      }
+      const size_t rowsT = (size_t)p.n * p.n;
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        if (nt >= NT) break;
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int h = nt * 8 + tig * 2 + e;
+          if (h < p.lnhHeads) {
+            if (ok0) p.lnhOut[(size_t)h * rowsT + (size_t)i0 * p.n + j0] = acc[nt][e];
+            if (ok1) p.lnhOut[(size_t)h * rowsT + (size_t)i1 * p.n + j1] = acc[nt][2 + e];
+          }
+        }
       }
     }
   }
@@ -1097,6 +1187,9 @@ inline bool canRun8(bool pair16, int n, int S, int cm, int oCh, int cCh) {
       && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
 
+struct LnhFuse { const float* s = nullptr; const float* o = nullptr; const __half* w = nullptr; float* out = nullptr; int heads = 0; };
+inline LF_TLS LnhFuse OPM_LNH;            // (armed by msaBlock for its MSA attention; consumed by run8)
+inline LF_TLS bool OPM_LNH_DONE = false;  // (run8 took it: the logits are in OPM_LNH's out)
 inline void run8(const uint8_t* Lcg8, const uint8_t* Rt8, const opmOut90::E8W& w8, const float* bias, const float* norm,
                  float* pair, int n, int nPad8, int Sp, float pScale, float up, bool after, unsigned* ovf, float* keep = nullptr) {
   Params8 p{};
@@ -1125,6 +1218,10 @@ inline void run8(const uint8_t* Lcg8, const uint8_t* Rt8, const opmOut90::E8W& w
   p.pScale = pScale;
   p.up = up;
   p.after = after;
+  if (OPM_LNH.out) {
+    p.lnhS = OPM_LNH.s; p.lnhO = OPM_LNH.o; p.lnhW = OPM_LNH.w; p.lnhOut = OPM_LNH.out; p.lnhHeads = OPM_LNH.heads;
+    OPM_LNH = LnhFuse{}; OPM_LNH_DONE = true;
+  }
 
   static LF_TLS bool attr8 = false;
   if (!attr8) {

@@ -3816,10 +3816,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     transition<T>(t.msa, rows, Cm, 4, parallelTransition, nullptr, t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * n);
   };
   if (!parallelTransition.empty() && !defer) update();
-  float* flat = scratch<float>("msaatt.flat", pairs * heads);
-  bool headMajor = false;
+  const bool lnhDone = opm16Fused90::OPM_LNH_DONE;
+  opm16Fused90::OPM_LNH_DONE = false;
+  float* flat = lnhDone ? scratchNamed<float>("msaatt.flat@lnh", pairs * heads) : scratch<float>("msaatt.flat", pairs * heads);
+  bool headMajor = lnhDone;
   if constexpr (std::is_same_v<T, half>) {
-    if (!shortPair(pairs, C)) {
+    if (!lnhDone && !shortPair(pairs, C)) {
       PAIR16 = t.p16;
       headMajor = lnNormHeads(t.pair, nullptr, flat, pairs, C, heads, pre + ".pairNormScale",
                               pre + ".pairNormOffset", pre + ".pairLogits");
@@ -4042,10 +4044,26 @@ void msaBlock(Trunk& t, int k, bool last) {
     if constexpr (std::is_same_v<T, half>) if (checking) opm0::checkBefore(t, B + ".outerProductMean");
     float* const origMask = t.msaMask;
     if (t.msaLateActive && t.msaMaskHt && (k > 0 || !msaLate::k0Exact())) t.msaMask = t.msaMaskHt;
+    opm16Fused90::OPM_LNH_DONE = false;
+    if constexpr (std::is_same_v<T, half>) {
+      // (AF3_OPM_LNH=1, opt-in: the MSA attention's pair LayerNorm + head projection (lnNormHeadsK) folded into the 8-bit OPM's
+      //  epilogue, same bytes; break-even on OpenBind-0, H100: +147 us on the OPM, -168 us of lnNormHeadsK a block)
+      static const bool lnhOn = getenv("AF3_OPM_LNH") && atoi(getenv("AF3_OPM_LNH")) > 0;
+      const std::string A = B + ".msaAttention1";
+      const int hA = (int)M.meta(A + ".heads", 0);
+      if (lnhOn && !last && t.C == 128 && hA > 0 && hA <= 16 && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C) &&
+          !M.flag("trunk.dialect.chaiMsaFeatures")) {
+        const std::string pl = A + ".pairLogits";
+        const std::string wb = hA == 16 ? pl : concatColumns(pl + "~pad16", 128, {{pl, hA, false}, {"", 16 - hA, false}});
+        opm16Fused90::OPM_LNH = { W(A + ".pairNormScale"), W(A + ".pairNormOffset"), Wh(wb),
+                                  scratchNamed<float>("msaatt.flat@lnh", (size_t)t.n * t.n * hA), hA };
+      }
+    }
     outerProductMean<T>(t, B + ".outerProductMean", lnOpm, lnAttFuse,
                         lnAttFuse ? (B + ".msaAttention1.actNormScale") : "",
                         lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep || checking);
     t.msaMask = origMask;
+    opm16Fused90::OPM_LNH = opm16Fused90::LnhFuse{};
     if constexpr (std::is_same_v<T, half>) if (checking) opm0::checkAfter(t);
     if (hoist.keep) opm0::done<T>(t, hoist.sig, last ? nullptr : lnAtt, B + ".outerProductMean");
     stage("msa.opm");
