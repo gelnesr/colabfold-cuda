@@ -1487,6 +1487,11 @@ static int foldMain(int argc, char** argv) {
           (!activeGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
           (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && recycleTolerance <= 0) ||
+          // (ported from faster #1776) from 192 tokens to 255 the first three passes, with 7 recycles or more: a pass's
+          // kernels there outlast the launches that queue them, so three eager passes leave the GPU enough queued work to
+          // hide the capture and instantiation below - ~8 ms of host time that left the GPU idle after one. OpenBind-0 on
+          // an H100 at 200 tokens: trunk 119.4 -> 116.7 ms, same bytes; from ~300 tokens one pass already hides it
+          (!activeGraph && pass < 3 && lastPass >= 7 && t.n >= 192 && t.n < 256) ||
           (!activeGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;
