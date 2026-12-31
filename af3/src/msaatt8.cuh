@@ -12,10 +12,14 @@ constexpr int R = 64, C = 64, LDA = C * 2 + 16, LDB = C * 2 + 16;
 constexpr size_t SMEM_VG  = (size_t)2 * C * LDB + (size_t)2 * R * LDA + (size_t)R * LDA;   // 46,080 B <= 48 KB
 constexpr size_t SMEM_OUT = (size_t)C * LDB + (size_t)2 * (2 * R * LDA);                   // 46,080 B <= 48 KB
 
+// (LNIN, AF3_VGL: the LayerNorm in the kernel from the f32 MSA - layerNormK<float, half, 64>'s own arithmetic, one warp a
+// row, lane holding channels lane and lane + 32 - so the halves in As are the ones its HBM round trip carried)
+template <bool LNIN = false>
 __global__ void __launch_bounds__(128, 4)
 vgToHeadsK(const half* __restrict__ ln, const half* __restrict__ Wv, const half* __restrict__ Wg,
            half* __restrict__ vh, half* __restrict__ gate,
-           int sc, int n, int ldw) {
+           int sc, int n, int ldw,
+           const float* __restrict__ msaIn, const float* __restrict__ lnScale, const float* __restrict__ lnOffset) {
   constexpr int BT = 4;
   const int j0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
   const int nj = min(BT, ldw - j0);
@@ -65,18 +69,58 @@ vgToHeadsK(const half* __restrict__ ln, const half* __restrict__ Wv, const half*
       cpAsync16(dst + lr * LDA + q * 16, ln + ((size_t)(s < sc ? s : 0) * n + j) * C + q * 8, s < sc);
     }
   };
-  loadAs(As, 0);
+  float xn[16][2];
+  float lsc0 = 0.f, lsc1 = 0.f, lof0 = 0.f, lof1 = 0.f;
+  auto loadX = [&](int t) {
+    const int j = j0 + t;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int s = s0 + warp * 16 + i;
+      const float* x = msaIn + ((size_t)(s < sc ? s : 0) * n + j) * C;
+      xn[i][0] = s < sc ? x[lane] : 0.f;
+      xn[i][1] = s < sc ? x[lane + 32] : 0.f;
+    }
+  };
+  auto lnStore = [&](unsigned char* dst) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      float xv[2] = { xn[i][0], xn[i][1] }, sm1 = 0, ss = 0;
+#pragma unroll
+      for (int k = 0; k < 2; ++k) { sm1 += xv[k]; ss += xv[k] * xv[k]; }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) { sm1 += __shfl_xor_sync(~0u, sm1, o); ss += __shfl_xor_sync(~0u, ss, o); }
+      float mean = sm1 / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+      xv[0] = (xv[0] - mean) * inv * lsc0 + lof0;
+      xv[1] = (xv[1] - mean) * inv * lsc1 + lof1;
+      unsigned char* row = dst + (warp * 16 + i) * LDA;
+      *reinterpret_cast<half*>(row + lane * 2) = fromF<half>(xv[0]);
+      *reinterpret_cast<half*>(row + (lane + 32) * 2) = fromF<half>(xv[1]);
+    }
+  };
+  if constexpr (LNIN) {
+    lsc0 = __ldg(lnScale + lane); lsc1 = __ldg(lnScale + lane + 32);
+    lof0 = __ldg(lnOffset + lane); lof1 = __ldg(lnOffset + lane + 32);
+    loadX(0);
+    lnStore(As);
+  } else {
+    loadAs(As, 0);
+  }
   cpCommit();
 
   for (int t = 0; t < nReal; ++t) {
     const int j = j0 + t;
     unsigned char* curAs = As + (size_t)(t & 1) * R * LDA;
+    if constexpr (LNIN) {
+      if (t + 1 < nReal) loadX(t + 1);     // (in flight under this token's products; stored after them)
+      cpWait<0>();
+    } else {
     if (t + 1 < nReal) {
       loadAs(As + (size_t)((t + 1) & 1) * R * LDA, t + 1);
       cpCommit();
       cpWait<1>();
     } else {
       cpWait<0>();
+    }
     }
     __syncthreads();
 
@@ -139,6 +183,7 @@ vgToHeadsK(const half* __restrict__ ln, const half* __restrict__ Wv, const half*
         *reinterpret_cast<uint4*>(gate + ((size_t)(s0 + r) * n + j) * C + q * 8) =
             *reinterpret_cast<const uint4*>(sOut + r * LDA + q * 16);
     }
+    if constexpr (LNIN) { if (t + 1 < nReal) lnStore(As + (size_t)((t + 1) & 1) * R * LDA); }
     if (t + 1 < nReal) __syncthreads();
   }
 }
@@ -275,7 +320,16 @@ fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
 inline void runVgToHeads(const half* ln, const half* Wv, const half* Wg,
                          half* vh, half* gate, int sc, int n, int ldw) {
   dim3 grid((unsigned)((ldw + 3) / 4), (unsigned)((sc + R - 1) / R));
-  pdlLaunch(vgToHeadsK, grid, dim3(128), SMEM_VG, ln, Wv, Wg, vh, gate, sc, n, ldw);
+  pdlLaunch(vgToHeadsK<false>, grid, dim3(128), SMEM_VG, ln, Wv, Wg, vh, gate, sc, n, ldw,
+            (const float*)nullptr, (const float*)nullptr, (const float*)nullptr);
+  CK(cudaGetLastError());
+}
+
+// (AF3_VGL: the LayerNorm from the f32 MSA in the same kernel - msaAttention's own layerNorm2 and its round trip skipped)
+inline void runVgToHeadsLn(const float* msa, const float* lnScale, const float* lnOffset, const half* Wv, const half* Wg,
+                           half* vh, half* gate, int sc, int n, int ldw) {
+  dim3 grid((unsigned)((ldw + 3) / 4), (unsigned)((sc + R - 1) / R));
+  pdlLaunch(vgToHeadsK<true>, grid, dim3(128), SMEM_VG, (const half*)nullptr, Wv, Wg, vh, gate, sc, n, ldw, msa, lnScale, lnOffset);
   CK(cudaGetLastError());
 }
 
