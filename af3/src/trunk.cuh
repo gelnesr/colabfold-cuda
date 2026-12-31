@@ -2592,6 +2592,9 @@ inline LF_TLS bool MSA_VG_DONE = false;
 // (AF3_VGL, on by default: where msaAttention would take its own LayerNorm before vgToHeadsK, the kernel takes it from the
 // f32 MSA instead - block 0 on residual passes, whose LayerNorm msaBlock then leaves to it; same bytes)
 inline bool vglOn() { static const bool on = !(getenv("AF3_VGL") && !atoi(getenv("AF3_VGL"))); return on; }
+// (msaBlock -> msaAttention: the replay's supplied LayerNorm was left to msaAttention, which takes it inside vgToHeadsK
+// where VGL dispatches and otherwise computes it exactly as the replay did, before any choice that reads lnGiven)
+inline LF_TLS bool MSA_VGL_REPLAY = false;
 inline bool vgfOn() { static const bool on = !(getenv("AF3_VGF") && !atoi(getenv("AF3_VGF"))); return on; }     // (default on; AF3_VGF=0 off)
 // (#864, claude) how many of the fused 8-bit outer product's `shift` powers of two go into its inputs, not onto its sums: those are f16 accumulators
 // over all MSA rows, and on job mixtures above 1,408 tokens the last MSA block's ran past 65504 (three of three such jobs lost the trunk there; a larger
@@ -3818,6 +3821,22 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   MSA_VG_DONE = false; MSA_VG_OUT = {};
   // (vh/gate already written whole by the OPM front-end: no room to ask for)
   const bool blocked = !vgPre && (shortPair(pairs, C) || !roomFor(wholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg"}));
+  {
+    const bool replayLn = MSA_VGL_REPLAY;
+    MSA_VGL_REPLAY = false;
+    if (replayLn && !lnGiven) {
+      // (with no supplied LayerNorm and no parallel transition, defer and lnBlocked are false exactly when !use90 && !blocked,
+      // so this is vgLn's own test below; declined, the replay's LayerNorm as it was, and every later choice sees it)
+      static const int msa8FuseEnvR = getenv("AF3_MSA8_FUSE") ? atoi(getenv("AF3_MSA8_FUSE")) : 3;
+      const bool vglWill = std::is_same_v<T, half> && !vgPre && !use90 && !blocked && parallelTransition.empty() &&
+                           !M.flag("trunk.dialect.chaiMsaFeatures") && Cm == 64 && heads == 8 && d == 8 && ccMajor() >= 8 &&
+                           (msa8FuseEnvR & 2) != 0;
+      if (!vglWill) {
+        lnGiven = scratch<T>("msaatt.ln", (size_t)S * n * Cm);
+        layerNorm2<float, T>(t.msa, lnGiven, (size_t)S * n, Cm, pre + ".actNormScale", pre + ".actNormOffset");
+      }
+    }
+  }
   // Chai-1's parallel branches share the original MSA. When the value
   // projection fits in one chunk, consume it before updating the MSA
   // in place, avoiding the full normalized half copy.
@@ -4029,7 +4048,9 @@ void msaBlock(Trunk& t, int k, bool last) {
       t.S = t.msaLateS;
       t.msaMaskHt = msaLate::maskForLate(t);
     }
-    if (t.opm0LnGiven && !last && !(std::is_same_v<T, half> && vglOn())) {
+    if (t.opm0LnGiven && !last && std::is_same_v<T, half> && vglOn()) {
+      MSA_VGL_REPLAY = true;     // (msaAttention takes it inside vgToHeadsK, or computes it as below where VGL declines)
+    } else if (t.opm0LnGiven && !last) {
       lnAtt = scratch<T>("msaatt.ln", (size_t)t.S * t.n * t.Cm);
       layerNorm2<float, T>(t.msa, lnAtt, (size_t)t.S * t.n, t.Cm, B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
     }
@@ -4116,6 +4137,7 @@ void msaBlock(Trunk& t, int k, bool last) {
   if (!last || updateFirst) {
     MSA_OT_PRE = (t.Cm == 64 && !sharded(t)) ? B + ".msaTransition" : std::string(); MSA_OT_DONE = false;
     msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
+    MSA_VGL_REPLAY = false;
     MSA_OT_PRE.clear();
     if (!MSA_OT_DONE)
     transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
