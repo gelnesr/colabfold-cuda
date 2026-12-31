@@ -334,6 +334,8 @@ static std::string approxModeTag() {
   return s + ")";
 }
 
+// (#1776 port: AF3_EAGER3=0 turns off the three eager trunk passes at 192-255 tokens)
+static bool eager3On() { static const bool on = !(getenv("AF3_EAGER3") && !atoi(getenv("AF3_EAGER3"))); return on; }
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--no-fp8] [--approx[=0|1|2|3]] [--spatt] [--toma] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair) - 8x for a fold that qualifies,
@@ -1578,6 +1580,10 @@ static int foldMain(int argc, char** argv) {
           (!activeGraph && !useTTGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
           (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && recycleTolerance <= 0) ||
+          // (#1776 port: from 192 to 255 tokens, with 7 recycles or more, the first three passes run eagerly. A pass's kernels
+          //  there outlast the launches that queue them, so the queued work hides the capture and instantiation of the replayed
+          //  pass. OpenBind-0 8-bit --spatt on an H100 at 200 tokens: trunk 106.2 -> 105.4 ms, total -0.08%, same bytes)
+          (!activeGraph && !useTTGraph && eager3On() && pass < 3 && lastPass >= 7 && t.n >= 192 && t.n < 256) ||
           (!activeGraph && ((!useTTGraph && !recycledEagerly) || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         if (!useTTGraph || (!ttSized[0] && !ttSized[1])) SCRATCH_ASKED.clear();
         if (trunkTomaTraceOn() && trunkTomaPassesEnv() > 0) {
