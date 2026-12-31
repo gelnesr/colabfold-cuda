@@ -2109,7 +2109,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s, int live);
+                         int L, int Lp, int sms, cudaStream_t s, int live, int liveIn);
 }
 #define AF3_OUTIN16 1
 struct OutIn16 { bool armed = false, done = false; std::string inPre; const void* ab = nullptr; int n = 0, np = 0; };
@@ -2140,7 +2140,7 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
                       tri90::outputMode(n) == 0 && n >= LF_EF2_OUTIN16_MINL;
   if (outgoing) OUTIN16.armed = false;
   if (oiFuse) {
-    tri90::triIn(pair, nullptr, pre + ".", a, nullptr, n, np, false, false, 0, 16.f, (n + 7) / 8 * 8);
+    tri90::triIn(pair, nullptr, pre + ".", a, nullptr, n, np, false, false, 0, 16.f, (n + 7) / 8 * 8, K);
     const int le = (n + 7) / 8 * 8;
     if (np == n) triContractBf16(true, np, plane, K, alpha, a, b, prod);
     else bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, le, le, le, alpha, a, np, plane, b, np, plane, prod, np, plane, K);
@@ -2156,13 +2156,13 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
                                TRI90_F(oN + "leftNormInputScale"), TRI90_F(oN + "leftNormInputOffset"),
                                TRI90_F(oN + "centerNormScale"), TRI90_F(oN + "centerNormOffset"),
                                TRI90_F(iN + "leftNormInputScale"), TRI90_F(iN + "leftNormInputOffset"),
-                               n, np, tri90::smCount(), STREAM, K);   // (planes [K, C): zeros from the TMA bound, no memset)
+                               n, np, tri90::smCount(), STREAM, K, live::planes(OUTIN16.inPre, C));   // (planes [K, C): zeros from the TMA bound, no memset)
     OUTIN16.done = true; OUTIN16.ab = a; OUTIN16.n = n; OUTIN16.np = np;
     return;
   }
   if (!oiSkip)
 #endif
-  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", a, nullptr, n, np, transpose, false, 0, 16.f, (n + 7) / 8 * 8);
+  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", a, nullptr, n, np, transpose, false, 0, 16.f, (n + 7) / 8 * 8, K);
   if (np == n) {
     triContractBf16(outgoing, np, plane, K, alpha, a, b, prod);
   } else {

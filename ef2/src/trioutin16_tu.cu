@@ -159,6 +159,7 @@ struct OI16Params {
   const float *gi, *bi, *go, *bo, *gin, *bin;
   int n, tiles_i, num_tiles;
   float eps;
+  int liveK;                         // phase 2: the incoming planes of a (and of b) the contraction reads; 64 or CZ
 #if LF_EF2_HOPPER_WAVE_GEN
   int half0;
 #endif
@@ -171,7 +172,7 @@ struct OI16EParams : OI16Params {
 constexpr int OI16_SMEM = 65536 + 65536 + 3 * 32768 + 256;
 static_assert(OI16_SMEM <= 232448, "triOutIn90F16K shared memory over sm_90's 227 KB");
 
-template <class P>
+template <class P, bool L64 = false>
 __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant__ P p) {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, OI16EParams>;
@@ -186,6 +187,11 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
   uint64_t *xFull = bars + 3,  *xReadDone = bars + 4, *xFree  = bars + 5;
   uint64_t *p1Full = bars + 6, *p1Empty = bars + 9, *p1Done = bars + 12;
   uint64_t *w2Full = bars + 13, *w2Empty = bars + 16, *stageDone = bars + 19;
+  // (phase 2's weight loads, 64 plane channels each, a's 4 then b's 4. liveK 64 needs a's first and b's first alone: slots 1 and 2
+  // once a tile, slot 0 (sZ) not at all - sZ is free once read, sX after load 0)
+  constexpr int NH = L64 ? 2 : 8;
+  auto hOf = [&](int li) { return li < NH / 2 ? li : 4 + (li - NH / 2); };
+  auto par2 = [&](int t, int li) { const int s = (li + 1) % 3; return (t * (NH == 8 ? (s ? 3 : 2) : (s ? 1 : 0)) + li / 3) & 1; };
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
@@ -296,9 +302,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 #pragma unroll
           for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + 16384 + kc * 4096, &p.tm_w_out, p1Full + s, 64 * kc, CZ + 32 * b, 0);
         }
-        for (int h = 0; h < 8; ++h) {
-          const int s = (h + 1) % 3, k = h / 3;
-          const int par = ((s ? it : 0) + k) & 1;
+        for (int h = 0; h < NH; ++h) {
+          const int s = (h + 1) % 3;
+          const int par = par2(it, h);
           if (h == 0) {
             mbar_wait(xReadDone, it & 1);
           } else if (h == 1) {
@@ -311,7 +317,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
           uint8_t* dst = sW128 + s * 65536;
           mbar_expect(w2Full + s, 65536);
 #pragma unroll
-          for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + kc * 16384, &p.tm_w_in, w2Full + s, 64 * kc, 128 * h, 0);
+          for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + kc * 16384, &p.tm_w_in, w2Full + s, 64 * kc, 128 * hOf(h), 0);
         }
         if (it + 1 < nIter) mbar_wait(w2Empty + 2, it & 1);
       }
@@ -481,7 +487,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 
       auto project = [&](float (&acc)[64], int h) {
         const int s = (h + 1) % 3;
-        mbar_wait(w2Full + s, ((s ? t : 0) + h / 3) & 1);
+        mbar_wait(w2Full + s, par2(t, h));
         wgmma_fence();
         chain128f(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{});
         wgmma_commit();
@@ -493,7 +499,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
       if (elect) tma_wait_read0();
       fence_proxy_async();
       named_bar_sync(bar, 128);
-      if (lane == 0) mbar_arrive(zEmpty);
+      if (lane == 0) { mbar_arrive(zEmpty); if (NH == 2) mbar_arrive(zFree); }
 
       auto retire = [&](float (&acc)[64], int h) {
         fence_regs(acc);
@@ -501,8 +507,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         if (lane == 0) {
           const int s = (h + 1) % 3;
           mbar_arrive(w2Empty + s);
-          if (h == 5) mbar_arrive(zFree);
-          if (h == 6) mbar_arrive(xFree);
+          if (NH == 8 && h == 5) mbar_arrive(zFree);
+          if (h == (NH == 8 ? 6 : 0)) mbar_arrive(xFree);
         }
         const int buf = h & 1;
         const uint32_t offS = (uint32_t)(buf * 8192);
@@ -526,15 +532,15 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         fence_proxy_async();
         if (h >= 1 && elect) tma_wait_read0();
         named_bar_sync(bar, 128);
-        if (elect) { tma_store_3d(abm, sStage + cw * 16384 + offS, i0, jw, 64 * h); tma_commit(); }
+        if (elect) { tma_store_3d(abm, sStage + cw * 16384 + offS, i0, jw, 64 * hOf(h)); tma_commit(); }
       };
 
 #pragma unroll
-      for (int h = 0; h < 8; h += 2) {
+      for (int h = 0; h < NH; h += 2) {
         project(bc, h + 1);
         wgmma_wait1();
         retire(ac, h);
-        if (h + 2 < 8) {
+        if (h + 2 < NH) {
           project(ac, h + 2);
           wgmma_wait1();
         } else {
@@ -569,16 +575,16 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
     }
     mbar_wait(zFull, t & 1);
     __syncwarp();
-    if (lane == 0) mbar_arrive(zEmpty);
+    if (lane == 0) { mbar_arrive(zEmpty); if (NH == 2) mbar_arrive(zFree); }
 #pragma unroll 1
-    for (int h = 0; h < 8; ++h) {
+    for (int h = 0; h < NH; ++h) {
       const int s = (h + 1) % 3;
-      mbar_wait(w2Full + s, ((s ? t : 0) + h / 3) & 1);
+      mbar_wait(w2Full + s, par2(t, h));
       __syncwarp();
       if (lane == 0) {
         mbar_arrive(w2Empty + s);
-        if (h == 5) mbar_arrive(zFree);
-        if (h == 6) mbar_arrive(xFree);
+        if (NH == 8 && h == 5) mbar_arrive(zFree);
+        if (h == (NH == 8 ? 6 : 0)) mbar_arrive(xFree);
       }
     }
   }
@@ -625,9 +631,10 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s, int live) {
+                         int L, int Lp, int sms, cudaStream_t s, int live, int liveIn) {
   const uint64_t n = (uint64_t)L, np = (uint64_t)Lp;
   const uint64_t planesX = (live > 0 && live < CZ) ? (uint64_t)live : (uint64_t)CZ;   // (TMA zero-fills planes [live, CZ))
+  const int liveSkip = liveIn == 64 ? 64 : CZ;   // (phase 2 makes the incoming update's live planes alone)
   // Flat 1D contiguous path when Lp == L and 8 | L (so L*L is a multiple of 64): matches triIn90K/triOutG90K's
   // 1D grid (zero wasted right-edge tiles at e.g. 400/600/800/1200) and uses 100% contiguous pair TMA loads/stores.
   if (Lp == L && (L & 7) == 0) {
@@ -655,8 +662,11 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
     p.num_tiles = (int)((nr + BI - 1) / BI);
 #endif
     p.eps = 1e-5f;
+    p.liveK = liveSkip;
     static thread_local bool rF = false;
-    launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rF);
+    static thread_local bool rF64 = false;
+    if (p.liveK == 64) launchOI16(triOutIn90F16K<OI16Params, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rF64);
+    else launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rF);
     return;
   }
   const uint64_t sFast = n * CZ * 2, sSlow = (uint64_t)CZ * 2;
@@ -676,6 +686,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
     p.gi = gi; p.bi = bi; p.go = go; p.bo = bo; p.gin = gin; p.bin = bin;
     p.n = L;
     p.eps = 1e-5f;
+    p.liveK = liveSkip;
   };
   const int rem = L & 63;
   const int full_tiles = (int)((n + BI - 1) / BI) * (int)((n + BJ - 1) / BJ);
@@ -701,7 +712,9 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
     p.tm_abe = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {np, np, (uint64_t)2 * CZ}, {np * 2, np * np * 2},
                         {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
     static thread_local bool rE = false;
-    launchOI16(triOutIn90F16K<OI16EParams>, p, (unsigned)std::min(p.num_tiles, sms), s, rE);
+    static thread_local bool rE64 = false;
+    if (p.liveK == 64) launchOI16(triOutIn90F16K<OI16EParams, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rE64);
+    else launchOI16(triOutIn90F16K<OI16EParams>, p, (unsigned)std::min(p.num_tiles, sms), s, rE);
     return;
   }
   OI16Params p{};
@@ -713,7 +726,9 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
   p.num_tiles = full_tiles;
 #endif
   static thread_local bool rB = false;
-  launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rB);
+  static thread_local bool rB64 = false;
+    if (p.liveK == 64) launchOI16(triOutIn90F16K<OI16Params, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rB64);
+    else launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rB);
 }
 #endif
 

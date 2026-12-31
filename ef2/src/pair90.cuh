@@ -5271,7 +5271,7 @@ inline bool triOutIn16(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab
                       TRI90_F(OutN + "leftNormInputScale"), TRI90_F(OutN + "leftNormInputOffset"),
                       TRI90_F(OutN + "centerNormScale"), TRI90_F(OutN + "centerNormOffset"),
                       TRI90_F(InN + "leftNormInputScale"), TRI90_F(InN + "leftNormInputOffset"),
-                      L, Lp, smCount(), STREAM, 0);
+                      L, Lp, smCount(), STREAM, 0, 0);
   return true;
 }
 #endif

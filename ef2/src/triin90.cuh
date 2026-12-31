@@ -624,7 +624,7 @@ struct InEdgeParams : Params {
 };
 
 // GATE: the four t2 blocks too (else the gated output kernel computes the gate itself, pair90.cuh's triOutG90K)
-template <bool HAS_MASK, bool ZF32, bool GATE, class P = Params>
+template <bool HAS_MASK, bool ZF32, bool GATE, class P = Params, bool L64 = false>
 __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
 #if LF_OWN(4)
 {
@@ -636,6 +636,10 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
   using TL = Tile<ZF32>;
   constexpr int SMEM_A = TL::BYTES, NKCA = TL::NKCA, CHUNK_CH = TL::CH;
   using RG = Ring<ZF32>;
+  // (EDGE: a tile's weight loads, 64 plane channels each, a's 4 then b's 4. liveK 64 needs a's first and b's first alone, and
+  // 2 + 1 loads a tile keep the input tile on slot 0 of the 3-slot ring as 8 + 1 do)
+  constexpr int NW = (EDGE && L64) ? 2 : 8;
+  auto jOf = [&](int li) { return li < NW / 2 ? li : 4 + (li - NW / 2); };
   constexpr int SKCH = RG::SKCH, SPB = RG::SPB, SLOT_BYTES = RG::SLOT, SMEM_W = RG::BYTES;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sA = smem;
@@ -673,13 +677,13 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
 #pragma unroll
         for (int kc = 0; kc < NKCA; ++kc) tma_load_3d(sA + kc * CHUNK_BYTES, tail ? &p.tm_t2 : &p.tm_z, ready, kc * CHUNK_CH, j0, i0);
         if constexpr (EDGE) {
-          for (unsigned b = 0; b < 8; ++b) {
-            const unsigned j = 9 * it + b + 1, slot = j % 3, round = j / 3;
+          for (unsigned b = 0; b < (unsigned)NW; ++b) {
+            const unsigned j = (unsigned)(NW + 1) * it + b + 1, slot = j % 3, round = j / 3;
             if (round) mbar_wait(wEmpty + slot, (round - 1) & 1);
             mbar_expect(wFull + slot, 65536);
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk)
-              tma_load_3d(sW + slot * 65536 + kk * 16384, &p.tm_w, wFull + slot, 64 * kk, 128 * b, 0);
+              tma_load_3d(sW + slot * 65536 + kk * 16384, &p.tm_w, wFull + slot, 64 * kk, 128 * jOf((int)b), 0);
           }
         }
       }
@@ -768,12 +772,13 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
 #pragma unroll
       for (int j = 0; j < SPB; ++j) { __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + (wi + j) % NSLOT); }
     };
+    int eBuf = 0;                         // (EDGE: the staging buffer, alternating by weight load)
     auto epilogue = [&](float (&acc)[32], int b) {
       fence_regs(acc);
       // warpgroup 1 starts once warpgroup 0 has retired two blocks (one with one block in flight); measured at 1,410 MHz, 2,000 tokens:
       // after one block 1,038 ms, two 1,023, three 1,029
       if (!EDGE && cw == 0 && t == 0 && b == (RG::TWO ? 1 : 0) && elect) mbar_arrive(go);
-      const int buf = EDGE ? ((b >> 1) & 1) : (b & 1);
+      const int buf = EDGE ? eBuf : (b & 1);
       const uint32_t sbuf = stage_u + (uint32_t)(buf * 8192 + (EDGE ? (b & 1) * 4096 : 0));
       uint8_t* sbufp = sStage + cw * STAGE_WG + buf * 8192;
       if (b < NAB) {                      // plane channels 32 b .. 32 b + 31: columns 0-31 the gates, 32-63 the projections
@@ -847,8 +852,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
         chain128f(acc, fa, smem_desc(sW_u + (wi % 3) * 65536), std::make_integer_sequence<int, 16>{});
         wgmma_commit();
       };
-      auto retire = [&](float (&acc)[64], int b) {
+      auto retire = [&](float (&acc)[64], int b, int li) {
         fence_regs(acc);
+        eBuf = li & 1;
         release(w++);
         float lo[32], hi[32];
 #pragma unroll
@@ -863,11 +869,11 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
 #else
 #pragma unroll 1
 #endif
-      for (int b = 0; b < NAB; b += 4) {
+      for (int li = 0; li < NW; li += 2) {
         project(bc, w + 1);
-        wgmma_wait1(); retire(ac, b);
-        if (b + 4 < NAB) { project(ac, w + 1); wgmma_wait1(); } else wgmma_wait0();
-        retire(bc, b + 2);
+        wgmma_wait1(); retire(ac, 2 * jOf(li), li);
+        if (li + 2 < NW) { project(ac, w + 1); wgmma_wait1(); } else wgmma_wait0();
+        retire(bc, 2 * jOf(li + 1), li + 1);
       }
     } else if constexpr (RG::TWO) {              // two blocks in flight: block b + 1 issued before block b's epilogue
       float acc0[32], acc1[32];
@@ -896,7 +902,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
   }
   if constexpr (EDGE) if (idle) {
 #pragma unroll 1
-    for (int b = 0; b < 9; ++b, ++w) { mbar_wait(wFull + w % 3, (w / 3) & 1); __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + w % 3); }
+    for (int b = 0; b < NW + 1; ++b, ++w) { mbar_wait(wFull + w % 3, (w / 3) & 1); __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + w % 3); }
   }
   if (elect) tma_wait_all();
 #else
@@ -1283,7 +1289,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   const uint64_t pld = customLd ? (uint64_t)ld : gd.pc;
   Params p;
   p.half0 = 0;
-  p.liveK = (f8 && live > 0 && live < CZ && live % 64 == 0) ? live : CZ;
+  p.liveK = (live > 0 && live < CZ && live % 64 == 0 && (f8 || live == 64)) ? live : CZ;   // (16-bit: the edge kernel takes 64 alone)
   const bool z16 = PAIR16;
   const uint64_t es = z16 ? 2 : 4;
   const uint64_t sFast = transpose ? gd.nc * CZ * es : (uint64_t)CZ * es, sSlow = transpose ? (uint64_t)CZ * es : gd.nc * CZ * es;
@@ -1341,9 +1347,13 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     static bool attr = false;
     if (!attr) {
       smemAttrNamed((triIn90K<false, false, false, InEdgeParams>), smemOf<false>(), "tri90::triIn90K<edge>");
+      smemAttrNamed((triIn90K<false, false, false, InEdgeParams, true>), smemOf<false>(), "tri90::triIn90K<edge,64>");
       attr = true;
     }
-    triIn90K<false, false, false, InEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, smemOf<false>(), STREAM>>>(e);
+    if (e.liveK == 64)
+      triIn90K<false, false, false, InEdgeParams, true><<<(unsigned)std::min(e.num_tiles, sms), NTHR, smemOf<false>(), STREAM>>>(e);
+    else
+      triIn90K<false, false, false, InEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, smemOf<false>(), STREAM>>>(e);
     return;
   }
   // In af3, tri.ab90f8 aliases grid.qkvg via SHARED_SLOT between blocks. When np == (n/64)*64+32
