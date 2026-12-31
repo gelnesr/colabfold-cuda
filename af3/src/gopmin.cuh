@@ -801,13 +801,15 @@ inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, cons
 // Transposed + R-scattered e4m3 front-end for Hopper opm8Fused3WgK (#568):
 // Writes Lcg8[4][nPad8*8][Sp] (8c x 8i tile rows, zero-padded past n and past S) and
 // Rt8[n*32][Sp] with R-column inverse permutation matching stmatrix.m8n8.x4.b16 so outputW stays natural.
-template <bool DUAL = false>
+template <bool DUAL = false, bool VG = false>
 __global__ void __launch_bounds__(128, 4)
 inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO,
                const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
                uint8_t* __restrict__ Lcg8, uint8_t* __restrict__ Rt8,
                int S, int Sp, int n, int nPad8, float scaleL, float scaleR,
-               half* __restrict__ lnAtt = nullptr, const float* __restrict__ lnS1 = nullptr, const float* __restrict__ lnO1 = nullptr) {
+               half* __restrict__ lnAtt = nullptr, const float* __restrict__ lnS1 = nullptr, const float* __restrict__ lnO1 = nullptr,
+               half* __restrict__ vh = nullptr, half* __restrict__ gateOut = nullptr,
+               const half* __restrict__ Wv = nullptr, const half* __restrict__ Wg = nullptr, int ldw = 0) {
   constexpr int CM8 = 64, O = 32, BT = 4, RS = 128, NC = 2 * O, LDA8 = CM8 * 2 + 16, LDB = NC * 2 + 16, TSTR = RS + 16;
   const int tok0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * RS;
   const int ntok = min(BT, nPad8 - tok0);
@@ -820,6 +822,10 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
   float* sMask = reinterpret_cast<float*>(sT + (size_t)2 * O * TSTR);
   float* sLnS = sMask + RS * BT;
   float* sLnO = sLnS + CM8;
+  // (VG: the next msaAttention1 value/gate weights after the dual LayerNorm block - 48 KiB in all, 4 CTAs an SM kept)
+  constexpr int LDV = CM8 * 2 + 16;
+  unsigned char* sWv = reinterpret_cast<unsigned char*>(sLnO + 3 * CM8);
+  unsigned char* sWg = sWv + (size_t)CM8 * LDV;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
@@ -829,6 +835,14 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
   for (int p = tid; p < CM8 * NC / 8; p += 128) {
     const int k = p / (NC / 8), q = p % (NC / 8);
     cpAsync16(Bs + k * LDB + q * 16, (q < O / 8 ? wl : wr) + (size_t)k * O + (q & (O / 8 - 1)) * 8, true);
+  }
+  if constexpr (VG) {
+#pragma unroll
+    for (int p = tid; p < CM8 * (CM8 / 8); p += 128) {
+      const int k = p >> 3, q = p & 7;
+      cpAsync16(sWv + k * LDV + q * 16, Wv + k * CM8 + q * 8, true);
+      cpAsync16(sWg + k * LDV + q * 16, Wg + k * CM8 + q * 8, true);
+    }
   }
   if (tid < CM8) { sLnS[tid] = lnS[tid]; sLnO[tid] = lnO[tid]; }
   if constexpr (DUAL) if (tid < CM8) { sLnO[CM8 + tid] = lnS1[tid]; sLnO[2 * CM8 + tid] = lnO1[tid]; }
@@ -863,6 +877,15 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
     const int t = it >> 1, h = it & 1, tok = tok0 + t, sb = s0 + h * R;
     if (tok >= n) {
       if (it + 1 < nIter) prefetchX(it + 1);
+      if constexpr (VG) {
+        if (tok < ldw) {     // (vgToHeadsK zero-fills the padded token columns of vh)
+          const uint4 zv = make_uint4(0u, 0u, 0u, 0u);
+          for (int p = tid; p < 8 * R; p += 128) {
+            const int hh = p >> 6, s = sb + (p & 63);
+            if (s < S) *reinterpret_cast<uint4*>(vh + (((size_t)hh * ldw + tok) * S + s) * 8) = zv;
+          }
+        }
+      }
       if (h == 1) {
         if (it + 1 == nIter) PDL_TRIGGER();
         const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
@@ -878,9 +901,14 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
     float4 xv[8];
 #pragma unroll
     for (int b = 0; b < 8; ++b) xv[b] = xpre[b];
-    if (it + 1 < nIter) prefetchX(it + 1);
+    if constexpr (!VG) { if (it + 1 < nIter) prefetchX(it + 1); }   // (VG: after the OPM product - registers)
     const int l16 = tid & 15, c0 = l16 * 4;
     const float4 g0 = *reinterpret_cast<const float4*>(sLnS + c0), b0 = *reinterpret_cast<const float4*>(sLnO + c0);
+    uint2 a1v[8];
+    if constexpr (VG) {
+#pragma unroll
+      for (int b = 0; b < 8; ++b) a1v[b] = make_uint2(0u, 0u);
+    }
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
       const int lr = b * 8 + (tid >> 4), s = sb + lr;
@@ -906,7 +934,8 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
           union { half2 h2[2]; uint2 u2; } p1;
           p1.h2[0] = __floats2half2_rn(fmaf(n0, g1.x, b1.x), fmaf(n1, g1.y, b1.y));
           p1.h2[1] = __floats2half2_rn(fmaf(n2, g1.z, b1.z), fmaf(n3, g1.w, b1.w));
-          *reinterpret_cast<uint2*>(lnAtt + ((size_t)s * n + tok) * CM8 + c0) = p1.u2;
+          if constexpr (VG) a1v[b] = p1.u2;
+          else *reinterpret_cast<uint2*>(lnAtt + ((size_t)s * n + tok) * CM8 + c0) = p1.u2;
         }
       }
     }
@@ -942,6 +971,55 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
       base[TSTR + sb_row] = q8(acc[nt][3] * mb);
     }
 
+    if constexpr (VG) {
+      // vgToHeadsK in place: the attention LayerNorm tile replaces the OPM one in As, then [v, gate] = ln @ [Wv, Wg]
+      // with the same ldmatrix/mma16816 sequence, rounding and layouts (vh[h][j][s][8], gate[s][j][64]): same bytes
+      if (it + 1 < nIter) prefetchX(it + 1);
+      __syncthreads();
+#pragma unroll
+      for (int b = 0; b < 8; ++b) *reinterpret_cast<uint2*>(As + (b * 8 + (tid >> 4)) * LDA8 + c0 * 2) = a1v[b];
+      __syncthreads();
+      const int sva = sb + sa, svb = sb + sb_row;
+#pragma unroll
+      for (int pass = 0; pass < 2; ++pass) {
+        const unsigned char* Bw = pass ? sWg : sWv;
+        float av[8][4];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) { av[nt][0] = 0.f; av[nt][1] = 0.f; av[nt][2] = 0.f; av[nt][3] = 0.f; }
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+          uint32_t a[4];
+          ldsm4(a, As + (warp * 16 + (lane & 15)) * LDA8 + ks * 32 + (lane >> 4) * 16);
+#pragma unroll
+          for (int nt = 0; nt < 8; nt += 2) {
+            uint32_t vb[4];
+            ldsm4t(vb, Bw + (ks * 16 + kl) * LDV + (nt * 8 + cl) * 2);
+            mma16816(av[nt], a, vb[0], vb[1]); mma16816(av[nt + 1], a, vb[2], vb[3]);
+          }
+        }
+        if (pass == 0) {
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            if (sva < S) *reinterpret_cast<half2*>(vh + (((size_t)nt * ldw + tok) * S + sva) * 8 + tig * 2) = __floats2half2_rn(av[nt][0], av[nt][1]);
+            if (svb < S) *reinterpret_cast<half2*>(vh + (((size_t)nt * ldw + tok) * S + svb) * 8 + tig * 2) = __floats2half2_rn(av[nt][2], av[nt][3]);
+          }
+        } else {
+          __syncthreads();     // (every warp past its last As read: As stages the gate rows, 128 B lines out)
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            *reinterpret_cast<half2*>(As + sa * LDA8 + nt * 16 + tig * 4) = __floats2half2_rn(av[nt][0], av[nt][1]);
+            *reinterpret_cast<half2*>(As + sb_row * LDA8 + nt * 16 + tig * 4) = __floats2half2_rn(av[nt][2], av[nt][3]);
+          }
+          __syncthreads();
+#pragma unroll
+          for (int p = tid; p < R * 8; p += 128) {
+            const int r = p >> 3, q = p & 7, s = sb + r;
+            if (s < S) *reinterpret_cast<uint4*>(gateOut + ((size_t)s * n + tok) * CM8 + q * 8) = *reinterpret_cast<const uint4*>(As + r * LDA8 + q * 16);
+          }
+        }
+      }
+    }
+
     if (h == 1) {
       __syncthreads();
       if (it + 1 == nIter) PDL_TRIGGER();
@@ -964,7 +1042,8 @@ inline void runPlain8Trans(const float* msa, const float* lnS, const float* lnO,
                            const half* wl, const half* wr, const float* mask,
                            uint8_t* Lcg8, uint8_t* Rt8, int S, int Sp, int n, int nPad8,
                            float scaleL, float scaleR,
-                           half* lnAtt = nullptr, const float* lnS1 = nullptr, const float* lnO1 = nullptr) {
+                           half* lnAtt = nullptr, const float* lnS1 = nullptr, const float* lnO1 = nullptr,
+                           half* vh = nullptr, half* gateOut = nullptr, const half* Wv = nullptr, const half* Wg = nullptr, int ldw = 0) {
   static const bool carve = [] {
     cudaFuncSetAttribute(inK8TiledTrans<true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(inK8TiledTrans<false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -972,12 +1051,26 @@ inline void runPlain8Trans(const float* msa, const float* lnS, const float* lnO,
   }();
   (void)carve;
   const dim3 grid((unsigned)((nPad8 + 3) / 4), (unsigned)(Sp / 128));
-  if (lnAtt) {
+  if (vh) {
+    // (AF3_VGF: the attention LayerNorm goes straight on to [v, gate] - msaAttention skips vgToHeadsK and the lnAtt round trip)
+    constexpr size_t smemVG = SMEM8_TILED<64, 32, false> + 2 * 64 * sizeof(float) + (size_t)2 * 64 * (64 * 2 + 16);
+    static const bool attrVG = [] {
+      cudaFuncSetAttribute(inK8TiledTrans<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemVG);
+      cudaFuncSetAttribute(inK8TiledTrans<true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+      return true;
+    }();
+    (void)attrVG;
+    pdlLaunch(inK8TiledTrans<true, true>, grid, dim3(128), smemVG,
+              msa, lnS, lnO, wl, wr, mask, Lcg8, Rt8, S, Sp, n, nPad8, scaleL, scaleR, (half*)nullptr, lnS1, lnO1,
+              vh, gateOut, Wv, Wg, ldw);
+  } else if (lnAtt) {
     pdlLaunch(inK8TiledTrans<true>, grid, dim3(128), SMEM8_TILED<64, 32, false> + 2 * 64 * sizeof(float),
-              msa, lnS, lnO, wl, wr, mask, Lcg8, Rt8, S, Sp, n, nPad8, scaleL, scaleR, lnAtt, lnS1, lnO1);
+              msa, lnS, lnO, wl, wr, mask, Lcg8, Rt8, S, Sp, n, nPad8, scaleL, scaleR, lnAtt, lnS1, lnO1,
+              (half*)nullptr, (half*)nullptr, (const half*)nullptr, (const half*)nullptr, 0);
   } else {
     pdlLaunch(inK8TiledTrans<false>, grid, dim3(128), SMEM8_TILED<64, 32, false>,
-              msa, lnS, lnO, wl, wr, mask, Lcg8, Rt8, S, Sp, n, nPad8, scaleL, scaleR, nullptr, nullptr, nullptr);
+              msa, lnS, lnO, wl, wr, mask, Lcg8, Rt8, S, Sp, n, nPad8, scaleL, scaleR, nullptr, nullptr, nullptr,
+              (half*)nullptr, (half*)nullptr, (const half*)nullptr, (const half*)nullptr, 0);
   }
   CK(cudaGetLastError());
 }

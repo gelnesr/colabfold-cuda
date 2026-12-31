@@ -2582,6 +2582,12 @@ constexpr int OPM_SHALLOW = 128;
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
 #include "gopmin.cuh"
 #include "msaatt8.cuh"
+// (AF3_VGF=1: the 8-bit dual OPM front-end writes msaAttention1's vh/gate itself - msaBlock fills MSA_VG_OUT before the
+// outer product, the launcher sets MSA_VG_DONE, msaAttention skips its LayerNorm and vgToHeadsK; same bytes)
+struct MsaVgOut { half* vh = nullptr; half* gate = nullptr; const half* Wv = nullptr; const half* Wg = nullptr; int ldw = 0, S = 0; };
+inline LF_TLS MsaVgOut MSA_VG_OUT;
+inline LF_TLS bool MSA_VG_DONE = false;
+inline bool vgfOn() { static const bool on = getenv("AF3_VGF") && atoi(getenv("AF3_VGF")); return on; }
 // (#864, claude) how many of the fused 8-bit outer product's `shift` powers of two go into its inputs, not onto its sums: those are f16 accumulators
 // over all MSA rows, and on job mixtures above 1,408 tokens the last MSA block's ran past 65504 (three of three such jobs lost the trunk there; a larger
 // divisor AF3_OPM_P8_DIV does nothing, it comes after the sums). Above that length one power more: at 1,024 rows the e4m3 P's 448 binds first then,
@@ -3012,7 +3018,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         const float scL = std::ldexp(1.f, -shL), scR = std::ldexp(1.f, -shR);
         gopm::runPlain8Trans(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                              Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, nPad8_8, scL, scR,
-                             lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr);
+                             lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
+                             (lnAttOut && MSA_VG_OUT.vh && MSA_VG_OUT.S == S) ? MSA_VG_OUT.vh : nullptr, MSA_VG_OUT.gate,
+                             MSA_VG_OUT.Wv, MSA_VG_OUT.Wg, MSA_VG_OUT.ldw);
+        if (lnAttOut && MSA_VG_OUT.vh && MSA_VG_OUT.S == S) MSA_VG_DONE = true;
       } else {
         gopm::runPlain8(t.msa, lnGiven,
                         lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
@@ -3791,7 +3800,11 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
   const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
   // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it)
-  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg"});
+  const bool vgPre = MSA_VG_DONE;
+  const MsaVgOut vgOut = MSA_VG_OUT;
+  MSA_VG_DONE = false; MSA_VG_OUT = {};
+  // (vh/gate already written whole by the OPM front-end: no room to ask for)
+  const bool blocked = !vgPre && (shortPair(pairs, C) || !roomFor(wholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg"}));
   // Chai-1's parallel branches share the original MSA. When the value
   // projection fits in one chunk, consume it before updating the MSA
   // in place, avoiding the full normalized half copy.
@@ -3805,7 +3818,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
                          || (blocked && !lnGiven && parallelTransition.empty()
                              && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"}));
   T* ln = lnGiven;
-  if (!lnGiven && !lnBlocked && !defer) {
+  if (vgPre && (use90 || defer || lnBlocked || !parallelTransition.empty())) { fprintf(stderr, "AF3_VGF: msaAttention left the vgToHeadsK path\n"); lfExit(1); }
+  if (!lnGiven && !lnBlocked && !defer && !vgPre) {
     ln = scratch<T>("msaatt.ln", rows * Cm);
     layerNorm2<float, T>(t.msa, ln, rows, Cm, pre + ".actNormScale", pre + ".actNormOffset");
   }
@@ -3866,6 +3880,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   static const int msa8FuseEnv = getenv("AF3_MSA8_FUSE") ? atoi(getenv("AF3_MSA8_FUSE")) : 3;
   const bool msa8Ok = std::is_same_v<T, half> && !chaiMask && Cm == 64 && heads == 8 && d == 8 && ccMajor() >= 8;
   const bool fuseVg8  = msa8Ok && (msa8FuseEnv & 2) != 0;
+  if (vgPre && !fuseVg8) { fprintf(stderr, "AF3_VGF: vgToHeadsK not taken\n"); lfExit(1); }
   const bool fuseOut8 = msa8Ok && (msa8FuseEnv & 1) != 0;
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
   T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
@@ -3887,6 +3902,11 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     if constexpr (std::is_same_v<T, half>) {
       if (fuseVg8) {
         const half* wv = reinterpret_cast<const half*>(Wvg);
+        if (vgPre) {
+          if (sc != S || S != vgOut.S || vh != vgOut.vh || gate != vgOut.gate || ldw != vgOut.ldw || wv != vgOut.Wv) {
+            fprintf(stderr, "AF3_VGF: vh/gate mismatch\n"); lfExit(1);
+          }
+        } else
         msa8::runVgToHeads(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
       } else {
         CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
@@ -4024,6 +4044,22 @@ void msaBlock(Trunk& t, int k, bool last) {
         lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
         lnAttFuse = lnAtt;
       }
+      if constexpr (std::is_same_v<T, half>) {
+        const std::string ap = B + ".msaAttention1";
+        const int ah = (int)M.meta(ap + ".heads"), ad = (int)M.meta(ap + ".dimension");
+        static const int msa8FuseEnvB = getenv("AF3_MSA8_FUSE") ? atoi(getenv("AF3_MSA8_FUSE")) : 3;
+        if (vgfOn() && opm8Dual && !last && k != 0 && t.Cm == 64 && ah == 8 && ad == 8 &&
+            (msa8FuseEnvB & 2) && ccMajor() >= 8 && !M.flag("trunk.dialect.chaiMsaFeatures") &&
+            !mpwa90::enabled(t.S, t.n, t.Cm, ah, ad) && !mpwa90::enabled16(t.S, t.n, t.Cm, ah, ad) &&
+            !shortPair((size_t)t.n * t.n, t.C)) {
+          const int ldw = (t.n + 7) / 8 * 8, Wd = ah * ad;
+          std::string wvg = concatColumns(ap + ".vg~stack", 1, {{ap + ".vProjection", t.Cm * Wd, false},
+                                                               {ap + ".gatingQuery", t.Cm * Wd, false}});
+          const half* wv = reinterpret_cast<const half*>(Wh(wvg));
+          MSA_VG_OUT = { scratch<half>("msaatt.vh", (size_t)t.S * ldw * Wd), scratch<half>("msaatt.gate", (size_t)t.S * t.n * Wd),
+                         wv, wv + (size_t)t.Cm * Wd, ldw, t.S };
+        }
+      }
     } else if (!opm8FuseLast) {
       lnOpm = scratch<T>("opm.ln", rows * t.Cm);
       if (last && msaLastLnOpt) {
@@ -4046,6 +4082,7 @@ void msaBlock(Trunk& t, int k, bool last) {
                         lnAttFuse ? (B + ".msaAttention1.actNormScale") : "",
                         lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep || checking);
     t.msaMask = origMask;
+    if (!MSA_VG_DONE) MSA_VG_OUT = {};
     if constexpr (std::is_same_v<T, half>) if (checking) opm0::checkAfter(t);
     if (hoist.keep) opm0::done<T>(t, hoist.sig, last ? nullptr : lnAtt, B + ".outerProductMean");
     stage("msa.opm");
