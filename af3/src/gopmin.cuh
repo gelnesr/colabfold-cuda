@@ -822,10 +822,12 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
   float* sMask = reinterpret_cast<float*>(sT + (size_t)2 * O * TSTR);
   float* sLnS = sMask + RS * BT;
   float* sLnO = sLnS + CM8;
-  // (VG: the next msaAttention1 value/gate weights after the dual LayerNorm block - 48 KiB in all, 4 CTAs an SM kept)
+  // (VG: the next msaAttention1 value/gate weights after the dual LayerNorm block, then sA1 - 56 KiB in all, still 4 CTAs an SM)
   constexpr int LDV = CM8 * 2 + 16;
   unsigned char* sWv = reinterpret_cast<unsigned char*>(sLnO + 3 * CM8);
   unsigned char* sWg = sWv + (size_t)CM8 * LDV;
+  // (VG: the attention LayerNorm tile, 64 rows x 128 B, 16-byte chunks XOR-swizzled by row - ORBIT, #106 8264667407)
+  unsigned char* sA1 = sWg + (size_t)CM8 * LDV;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
@@ -904,11 +906,6 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
     if constexpr (!VG) { if (it + 1 < nIter) prefetchX(it + 1); }   // (VG: after the OPM product - registers)
     const int l16 = tid & 15, c0 = l16 * 4;
     const float4 g0 = *reinterpret_cast<const float4*>(sLnS + c0), b0 = *reinterpret_cast<const float4*>(sLnO + c0);
-    uint2 a1v[8];
-    if constexpr (VG) {
-#pragma unroll
-      for (int b = 0; b < 8; ++b) a1v[b] = make_uint2(0u, 0u);
-    }
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
       const int lr = b * 8 + (tid >> 4), s = sb + lr;
@@ -934,8 +931,10 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
           union { half2 h2[2]; uint2 u2; } p1;
           p1.h2[0] = __floats2half2_rn(fmaf(n0, g1.x, b1.x), fmaf(n1, g1.y, b1.y));
           p1.h2[1] = __floats2half2_rn(fmaf(n2, g1.z, b1.z), fmaf(n3, g1.w, b1.w));
-          if constexpr (VG) a1v[b] = p1.u2;
+          if constexpr (VG) *reinterpret_cast<uint2*>(sA1 + 128 * lr + ((c0 * 2) ^ ((lr & 7) << 4))) = p1.u2;
           else *reinterpret_cast<uint2*>(lnAtt + ((size_t)s * n + tok) * CM8 + c0) = p1.u2;
+        } else if constexpr (VG) {
+          *reinterpret_cast<uint2*>(sA1 + 128 * lr + ((c0 * 2) ^ ((lr & 7) << 4))) = make_uint2(0u, 0u);
         }
       }
     }
@@ -972,13 +971,8 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
     }
 
     if constexpr (VG) {
-      // vgToHeadsK in place: the attention LayerNorm tile replaces the OPM one in As, then [v, gate] = ln @ [Wv, Wg]
-      // with the same ldmatrix/mma16816 sequence, rounding and layouts (vh[h][j][s][8], gate[s][j][64]): same bytes
-      if (it + 1 < nIter) prefetchX(it + 1);
-      __syncthreads();
-#pragma unroll
-      for (int b = 0; b < 8; ++b) *reinterpret_cast<uint2*>(As + (b * 8 + (tid >> 4)) * LDA8 + c0 * 2) = a1v[b];
-      __syncthreads();
+      // vgToHeadsK in place: [v, gate] = ln @ [Wv, Wg] off the attention LayerNorm tile sA1 the dual pass wrote, with the
+      // same ldmatrix/mma16816 sequence, rounding and layouts (vh[h][j][s][8], gate[s][j][64]): same bytes
       const int sva = sb + sa, svb = sb + sb_row;
 #pragma unroll
       for (int pass = 0; pass < 2; ++pass) {
@@ -989,7 +983,7 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
           uint32_t a[4];
-          ldsm4(a, As + (warp * 16 + (lane & 15)) * LDA8 + ks * 32 + (lane >> 4) * 16);
+          { const int ar = warp * 16 + (lane & 15); ldsm4(a, sA1 + 128 * ar + ((ks * 32 + (lane >> 4) * 16) ^ ((ar & 7) << 4))); }
 #pragma unroll
           for (int nt = 0; nt < 8; nt += 2) {
             uint32_t vb[4];
@@ -1004,6 +998,7 @@ inK8TiledTrans(const float* __restrict__ msa, const float* __restrict__ lnS, con
             if (svb < S) *reinterpret_cast<half2*>(vh + (((size_t)nt * ldw + tok) * S + svb) * 8 + tig * 2) = __floats2half2_rn(av[nt][2], av[nt][3]);
           }
         } else {
+          if (it + 1 < nIter) prefetchX(it + 1);
           __syncthreads();     // (every warp past its last As read: As stages the gate rows, 128 B lines out)
 #pragma unroll
           for (int nt = 0; nt < 8; ++nt) {
@@ -1053,7 +1048,7 @@ inline void runPlain8Trans(const float* msa, const float* lnS, const float* lnO,
   const dim3 grid((unsigned)((nPad8 + 3) / 4), (unsigned)(Sp / 128));
   if (vh) {
     // (AF3_VGF: the attention LayerNorm goes straight on to [v, gate] - msaAttention skips vgToHeadsK and the lnAtt round trip)
-    constexpr size_t smemVG = SMEM8_TILED<64, 32, false> + 2 * 64 * sizeof(float) + (size_t)2 * 64 * (64 * 2 + 16);
+    constexpr size_t smemVG = SMEM8_TILED<64, 32, false> + 2 * 64 * sizeof(float) + (size_t)2 * 64 * (64 * 2 + 16) + 64 * 128;
     static const bool attrVG = [] {
       cudaFuncSetAttribute(inK8TiledTrans<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemVG);
       cudaFuncSetAttribute(inK8TiledTrans<true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
