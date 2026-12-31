@@ -2088,8 +2088,8 @@ __global__ void addGateBiasK(T* qkvg, const float* bias, size_t rows, int Wd) {
 // layerNormK norms it (the same arithmetic, so `norm` is byte-identical) into `norm` AND shared memory, then
 // projected on the tensor cores to 16 padded heads, head-major (out[h][row]) - where cuBLAS took the
 // few-column GEMM as a 16x16 WMMA kernel that read the whole normed pair back.
-template <int C, int WARPS, class PT = float,
-          int MINB = C <= 64 ? 6 : C == 128 ? 5 : C == 256 ? 4 : C == 384 ? 3 : 2>
+template <int C> constexpr int lnhMinB() { return C <= 64 ? 6 : C == 128 ? 5 : C == 256 ? 4 : C == 384 ? 3 : 2; }
+template <int C, int WARPS, class PT = float, int MINB = lnhMinB<C>(), int BOV = 0>
 __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __restrict__ x, const float* __restrict__ scale,
     const float* __restrict__ offset, const half* __restrict__ Wp, half* __restrict__ norm, float* __restrict__ out,
     size_t rows, int heads, int ntr) {
@@ -2109,7 +2109,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
     }
   }
   cpCommit();
-  constexpr int B = C >= 384 ? 4 : 8;
+  constexpr int B = BOV ? BOV : C >= 384 ? 4 : 8;     // (C 128: 16 rows a warp in flight, same bytes; OpenBind-0 1,000 tokens 165.9 -> 163.4 us a call)
   // C >= 256: 8/16-byte vectorised global loads (uint4 at C 256/512, uint2 at C 384, float4 when PT is float),
   // swizzled shared stores (swX only touches bits 3..5 of c, so 4/8-half chunks stay contiguous) and global norm
   // stores, with MINB 3 at C 384 and 2 at C 512 (5CAJ: protenix2 35.4 -> 31.3 ms, opendde 25.4 -> 22.2 ms,
@@ -2309,9 +2309,17 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
                                  : concatColumns(projName + "~pad16", CC, {{projName, heads, false}, {"", 16 - heads, false}});
     WITH_PAIR_T(
       static LF_TLS bool attr = false;
+      static const int lnhB = getenv("AF3_LNH_B") ? atoi(getenv("AF3_LNH_B")) : 16;     // (AF3_LNH_B=0: the 8-row form)
+      if (CC == 128 && lnhB == 16) {
+        static LF_TLS bool attr16 = false;
+        if (!attr16) { smemAttr((lnNormHeadsK<CC, WARPS, PT, lnhMinB<CC>(), 16>), (int)smem); attr16 = true; }
+        lnNormHeadsK<CC, WARPS, PT, lnhMinB<CC>(), 16><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+          pair, W(scaleName), W(offsetName), Wh(wb), norm, raw, rows, heads, ntr);
+      } else {
       if (!attr) { smemAttr((lnNormHeadsK<CC, WARPS, PT>), (int)smem); attr = true; }
       lnNormHeadsK<CC, WARPS, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-        pair, W(scaleName), W(offsetName), Wh(wb), norm, raw, rows, heads, ntr));
+        pair, W(scaleName), W(offsetName), Wh(wb), norm, raw, rows, heads, ntr);
+      });
     return true;
   };
   auto run = [&](auto width) -> bool {
