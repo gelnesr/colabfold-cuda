@@ -2584,7 +2584,9 @@ constexpr int OPM_SHALLOW = 128;
 #include "msaatt8.cuh"
 // (AF3_VGF, on by default: the 8-bit dual OPM front-end writes msaAttention1's vh/gate itself - msaBlock fills MSA_VG_OUT before the
 // outer product, the launcher sets MSA_VG_DONE, msaAttention skips its LayerNorm and vgToHeadsK; same bytes)
-struct MsaVgOut { half* vh = nullptr; half* gate = nullptr; const half* Wv = nullptr; const half* Wg = nullptr; int ldw = 0, S = 0; };
+// (msaBlock marks the block eligible (Wv/Wg); the OPM asks for vh/gate only on the fused 8-bit path, after the lr8 decision,
+// and only where msaAttention would hold them whole - its own wholeBytes + FOLD_CACHE_BYTES test - else the chunk path stays)
+struct MsaVgOut { half* vh = nullptr; half* gate = nullptr; const half* Wv = nullptr; const half* Wg = nullptr; int ldw = 0, S = 0, Wd = 0; };
 inline LF_TLS MsaVgOut MSA_VG_OUT;
 inline LF_TLS bool MSA_VG_DONE = false;
 inline bool vgfOn() { static const bool on = !(getenv("AF3_VGF") && !atoi(getenv("AF3_VGF"))); return on; }     // (default on; AF3_VGF=0 off)
@@ -3016,12 +3018,20 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         const int extra = opm8Extra(shift, n);
         const int shL = extra / 2, shR = extra - shL;
         const float scL = std::ldexp(1.f, -shL), scR = std::ldexp(1.f, -shR);
+        if (lnAttOut && MSA_VG_OUT.Wv && MSA_VG_OUT.S == S) {
+          const size_t vgWhole = (size_t)t.Smax * ((size_t)4 * n + MSA_VG_OUT.ldw) * MSA_VG_OUT.Wd * sizeof(half);
+          if (!shortPair((size_t)n * n, C) && roomFor(vgWhole + FOLD_CACHE_BYTES, {"msaatt.vg"})) {
+            MSA_VG_OUT.vh = scratch<half>("msaatt.vh", (size_t)S * MSA_VG_OUT.ldw * MSA_VG_OUT.Wd);
+            MSA_VG_OUT.gate = scratch<half>("msaatt.gate", (size_t)S * n * MSA_VG_OUT.Wd);
+          }
+        }
+        const bool vgHere = lnAttOut && MSA_VG_OUT.vh && MSA_VG_OUT.S == S;
         gopm::runPlain8Trans(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                              Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, nPad8_8, scL, scR,
                              lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
-                             (lnAttOut && MSA_VG_OUT.vh && MSA_VG_OUT.S == S) ? MSA_VG_OUT.vh : nullptr, MSA_VG_OUT.gate,
+                             vgHere ? MSA_VG_OUT.vh : nullptr, MSA_VG_OUT.gate,
                              MSA_VG_OUT.Wv, MSA_VG_OUT.Wg, MSA_VG_OUT.ldw);
-        if (lnAttOut && MSA_VG_OUT.vh && MSA_VG_OUT.S == S) MSA_VG_DONE = true;
+        if (vgHere) MSA_VG_DONE = true;
       } else {
         gopm::runPlain8(t.msa, lnGiven,
                         lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
@@ -4045,19 +4055,18 @@ void msaBlock(Trunk& t, int k, bool last) {
         lnAttFuse = lnAtt;
       }
       if constexpr (std::is_same_v<T, half>) {
-        const std::string ap = B + ".msaAttention1";
-        const int ah = (int)M.meta(ap + ".heads"), ad = (int)M.meta(ap + ".dimension");
         static const int msa8FuseEnvB = getenv("AF3_MSA8_FUSE") ? atoi(getenv("AF3_MSA8_FUSE")) : 3;
-        if (vgfOn() && opm8Dual && !last && k != 0 && t.Cm == 64 && ah == 8 && ad == 8 &&
-            (msa8FuseEnvB & 2) && ccMajor() >= 8 && !M.flag("trunk.dialect.chaiMsaFeatures") &&
-            !mpwa90::enabled(t.S, t.n, t.Cm, ah, ad) && !mpwa90::enabled16(t.S, t.n, t.Cm, ah, ad) &&
-            !shortPair((size_t)t.n * t.n, t.C)) {
-          const int ldw = (t.n + 7) / 8 * 8, Wd = ah * ad;
-          std::string wvg = concatColumns(ap + ".vg~stack", 1, {{ap + ".vProjection", t.Cm * Wd, false},
-                                                               {ap + ".gatingQuery", t.Cm * Wd, false}});
-          const half* wv = reinterpret_cast<const half*>(Wh(wvg));
-          MSA_VG_OUT = { scratch<half>("msaatt.vh", (size_t)t.S * ldw * Wd), scratch<half>("msaatt.gate", (size_t)t.S * t.n * Wd),
-                         wv, wv + (size_t)t.Cm * Wd, ldw, t.S };
+        if (vgfOn() && opm8Dual && !last && k != 0 && t.Cm == 64 && (msa8FuseEnvB & 2) && ccMajor() >= 8 &&
+            !M.flag("trunk.dialect.chaiMsaFeatures") && !shortPair((size_t)t.n * t.n, t.C)) {
+          const std::string ap = B + ".msaAttention1";
+          const int ah = (int)M.meta(ap + ".heads"), ad = (int)M.meta(ap + ".dimension");
+          if (ah == 8 && ad == 8 && !mpwa90::enabled(t.S, t.n, t.Cm, ah, ad) && !mpwa90::enabled16(t.S, t.n, t.Cm, ah, ad)) {
+            const int ldw = (t.n + 7) / 8 * 8, Wd = ah * ad;
+            std::string wvg = concatColumns(ap + ".vg~stack", 1, {{ap + ".vProjection", t.Cm * Wd, false},
+                                                                 {ap + ".gatingQuery", t.Cm * Wd, false}});
+            const half* wv = reinterpret_cast<const half*>(Wh(wvg));
+            MSA_VG_OUT = { nullptr, nullptr, wv, wv + (size_t)t.Cm * Wd, ldw, t.S, Wd };
+          }
         }
       }
     } else if (!opm8FuseLast) {
