@@ -2563,8 +2563,17 @@ static int foldMain(int argc, char** argv) {
       static const bool confOptForGraph = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));
       static const int confGraphEnv = getenv("AF3_CONF_GRAPH") ? atoi(getenv("AF3_CONF_GRAPH")) : 1;
       static const int confGraphMinN = getenv("AF3_CONF_GRAPH_MINN") ? atoi(getenv("AF3_CONF_GRAPH_MINN")) : 384;
+      // (genie: below confGraphMinN a warm fold's heads are all one graph, captured at sample 0 - its scratch sized from what
+      //  the last fold's eager sample 0 asked for, where the head's buffers are the same: length, samples, dense slots,
+      //  chains and mask. There the eager head was host-bound - 1.8-4.4 ms of launches for ~0.8 ms of GPU at 200 tokens -
+      //  and from 400 up the eager sample 0 overlaps its own GPU work, so the capture would only idle the card.
+      //  AF3_CONF_K0CAP=0 off, 2 at every length)
+      static const int confK0Env = getenv("AF3_CONF_K0CAP") ? atoi(getenv("AF3_CONF_K0CAP")) : 1;
+      // (genie: and the launching thread waits for the scoring's start only once every head is queued, not after sample 0's:
+      //  0.7-1.3 ms the card sat idle at 200 tokens. AF3_CONF_LATEFIN=0: after sample 0, as before)
+      static const bool confLateFin = !(getenv("AF3_CONF_LATEFIN") && !atoi(getenv("AF3_CONF_LATEFIN")));
       const bool useConfGraph = confGraphOn() && confOptForGraph && GRAPHS && cn >= 3 && !STAGES && !shortHereAll &&
-                                (confGraphEnv >= 2 || t.n >= confGraphMinN) &&
+                                (confGraphEnv >= 2 || t.n >= confGraphMinN || confK0Env >= 1) &&
                                 !M.flag("trunk.dialect.confidenceGlobalNorm") &&
                                 !M.flag("trunk.dialect.reembedConfidencePair") &&
                                 !M.flag("trunk.dialect.chaiConfidence") &&
@@ -2589,6 +2598,18 @@ static int foldMain(int argc, char** argv) {
       }
       cudaGraphExec_t confGraph = nullptr;
       bool confGraphFailed = false;
+      const bool k0Here = useConfGraph && (confK0Env >= 2 || (confK0Env == 1 && t.n < confGraphMinN));
+      uint64_t confKey = 1469598103934665603ull;      // (FNV-1a over what sizes the head's buffers)
+      if (k0Here) {
+        auto mixKey = [&confKey](const void* p, size_t bytes) {
+          const unsigned char* b = static_cast<const unsigned char*>(p);
+          for (size_t i = 0; i < bytes; ++i) { confKey ^= b[i]; confKey *= 1099511628211ull; }
+        };
+        const int keyN = t.n, keyDense = (int)M.meta("batch.dense"); const size_t keyCn = cn;
+        mixKey(&keyN, sizeof keyN); mixKey(&keyDense, sizeof keyDense); mixKey(&keyCn, sizeof keyCn);
+        for (const char* key : { "batch.asymId", "batch.outputAsymId", "batch.seqMask" })
+          if (M.has(key)) mixKey(M.f(key), M.len(key) * sizeof(float));
+      }
       for (int k = 0; k < (int)cn; ++k) {
         if (wantConfSp) {
           fl90::SPARSE_SELECT_PASS = true;   // (before the reset, which may read it) fresh per-sample masks [0..cn-1] for independent 3D poses (eager == graph)
@@ -2609,9 +2630,12 @@ static int foldMain(int argc, char** argv) {
         if (useConfP8) triP8OnPass(k);
         const bool last = c0 + k + 1 == runs.size();
         const bool consumeHere = !useConfGraph && last && lastGroup;
-        if (useConfGraph && k == 0) SCRATCH_ASKED.clear();
         const int confCapK = (useConfP8 && tci8::measuring()) ? 2 : 1;
-        if (useConfGraph && k >= confCapK && !confGraph && !confGraphFailed && sizeScratchForCapture()) {
+        static LF_TLS std::map<std::string, size_t> confAsked; static LF_TLS uint64_t confAskedKey = 0;
+        const bool capAt0 = k == 0 && k0Here && confCapK == 1 && confAskedKey == confKey && !confAsked.empty();
+        if (useConfGraph && k == 0) { if (capAt0) SCRATCH_ASKED = confAsked; else SCRATCH_ASKED.clear(); }
+        if (useConfGraph && (k >= confCapK || capAt0) && !confGraph && !confGraphFailed && sizeScratchForCapture()) {
+          if (k >= confCapK && k0Here) { confAsked = SCRATCH_ASKED; confAskedKey = confKey; }
           cudaGraph_t cg;
           CONF_DEFER = &confSlots[k];
           CONF_GRAPH_SKIP_D2H = true;
@@ -2642,9 +2666,12 @@ static int foldMain(int argc, char** argv) {
         }
         if (!useConfGraph) releaseConcatCopies();
         memReport("confidence");
-        if (k == 0) scoringStarted.get();
-        finishSampleHost(k);
+        if (!confLateFin) {
+          if (k == 0) scoringStarted.get();
+          finishSampleHost(k);
+        }
       }
+      if (confLateFin) { scoringStarted.get(); for (int k = 0; k < (int)cn; ++k) finishSampleHost(k); }
       if (confGraph) { CK(cudaGraphExecDestroy(confGraph)); confGraph = nullptr; }
       if (wantConfSp) {
         fl90::SPARSE_PASS = false;
