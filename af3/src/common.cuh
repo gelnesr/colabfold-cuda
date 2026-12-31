@@ -560,12 +560,16 @@ inline int spHole16EnvC() { static const int v = getenv("AF3_FL_SP_HOLE16") ? at
 //  density gate at 75 pct in that range only, each still overridden by its own switch; 0 = dense there, as before)
 // (genie: 8-bit sparse triangle attention below the 577..768 band, AF3_FL_SP_8_400, default 0 pending a DockQ screen.
 //  1 = 449..576 and keeps that band's 75 pct density gate; 2 = 353..576 with no gate. One H100 SXM, OpenBind-0
-//  --approx=2 --spatt: mode 1 is -3.9 pct at 512 and -6.1 pct at 576; mode 2 adds -2.1 pct at 400, which mode 1's
-//  gate declines as too dilute. Below ~353 tokens the selector keeps every tile and only costs its own time - at
-//  200 tokens it is a 2.8 pct loss - so neither mode reaches there. Floor and cut stay at the n >= 769 values:
-//  the 577..768 band's cut of 75 measured slower at 400 and 600.)
+//  --approx=2 --spatt, 6-call warm medians, off / 1 / 2: 400 605.7 / 608.9 / 593.1 ms, 512 889.1 / 871.0 / 857.4,
+//  576 1098.7 / 1048.7 / 1036.2, and 200 and 600 byte-identical in every mode. So mode 1 is -2.0 pct at 512 and
+//  -4.6 pct at 576; mode 2 is -3.6 / -5.7 there and adds -2.1 pct at 400, which mode 1's gate declines as too
+//  dilute (gated 605.2 vs ungated 594.6 against 607.7 stock). The 400 win reproduced at -2.09 pct over 24
+//  interleaved processes, 22/24 pairs. Only exactly 2 selects the ungated band, so a typo stays off. Below ~353
+//  tokens the selector keeps every tile and only costs its own time - at 200 tokens it is a 2.8 pct loss - so
+//  neither mode reaches there. Floor and cut stay at the n >= 769 values: the 577..768 band's cut of 75 measured
+//  slower at 400 and 600.)
 inline int sp8_400Env() { static const int v = getenv("AF3_FL_SP_8_400") ? atoi(getenv("AF3_FL_SP_8_400")) : 0; return v; }
-inline bool sp8_400On(int n) { const int v = sp8_400Env(); return v == 1 ? (n >= 449 && n <= 576) : (v >= 2 && n >= 353 && n <= 576); }
+inline bool sp8_400On(int n) { const int v = sp8_400Env(); return v == 1 ? (n >= 449 && n <= 576) : (v == 2 && n >= 353 && n <= 576); }
 inline bool sp8_600On(int n) { static const int v = getenv("AF3_FL_SP_8_600") ? atoi(getenv("AF3_FL_SP_8_600")) : 1; return v > 0 && n >= 577 && n <= 768; }
 inline bool spLenOk(int n, bool is8) { return n >= spMinNEnv() || (is8 && sp8_600On(n)) || (is8 && sp8_400On(n)) || (!is8 && sp16_600Env() > 0 && (sp16_600LenOk(n) || (spHole16EnvC() >= 2 && n >= 577 && n <= 768))); }
 inline int spConfEnv() { static const int v = getenv("AF3_FL_SP_CONF") ? atoi(getenv("AF3_FL_SP_CONF")) : 1; return v; }
