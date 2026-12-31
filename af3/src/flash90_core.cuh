@@ -1492,7 +1492,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
               }
             }
           }
-          if constexpr (std::is_same_v<OT, half> && D == 32 && !K8 && !GATED) {
+          if constexpr (std::is_same_v<OT, half> && D == 32 && !GATED &&
+              (!K8 || (RB && QQ && NST == 4 && BT == 4 && PIPE && !MIXED && !LONG_BIAS && !KEEP_KV))) {
             if (p.out8) {
               if (live && i < n && ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u)) atomicExch(p.pvOvf, 1u);
               uint16_t b[4];

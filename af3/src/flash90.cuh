@@ -5015,6 +5015,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 static const bool s200Qq8 = !(getenv("AF3_FL_200_8_QQ") && !atoi(getenv("AF3_FL_200_8_QQ")));
                 if (s200Qq8 && sms >= 114 && heads == 4 && n >= 193 && n <= 256) {
                   const int last = (n - 1) % BK + 1;
+                  // e4m3 gathered rows at 193..256 (128 B a pair instead of 256). The kernel converts the
+                  // same f16 value the f16 consumer would have converted, so this is the same double rounding.
+                  static const bool s200Out8 = !(getenv("AF3_FL_200_OUT8") && !atoi(getenv("AF3_FL_200_OUT8")));
+                  p.out8 = s200Out8 && GATE_OUT.out8Want && GATE_OUT.in && !GATE_OUT.out && at == 0 && r == rows &&
+                           rows == (size_t)n && heads == 4 && D == 32;
+                  if (p.out8) GATE_OUT.out8 = true;
                   if (last <= 16) shortBias200_8<16>(p, blocks);
                   else if (last <= 32) shortBias200_8<32>(p, blocks);
                   else if (last <= 48) shortBias200_8<48>(p, blocks);
