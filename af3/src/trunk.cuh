@@ -2582,12 +2582,12 @@ constexpr int OPM_SHALLOW = 128;
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
 #include "gopmin.cuh"
 #include "msaatt8.cuh"
-// (AF3_VGF=1: the 8-bit dual OPM front-end writes msaAttention1's vh/gate itself - msaBlock fills MSA_VG_OUT before the
+// (AF3_VGF, on by default: the 8-bit dual OPM front-end writes msaAttention1's vh/gate itself - msaBlock fills MSA_VG_OUT before the
 // outer product, the launcher sets MSA_VG_DONE, msaAttention skips its LayerNorm and vgToHeadsK; same bytes)
 struct MsaVgOut { half* vh = nullptr; half* gate = nullptr; const half* Wv = nullptr; const half* Wg = nullptr; int ldw = 0, S = 0; };
 inline LF_TLS MsaVgOut MSA_VG_OUT;
 inline LF_TLS bool MSA_VG_DONE = false;
-inline bool vgfOn() { static const bool on = getenv("AF3_VGF") && atoi(getenv("AF3_VGF")); return on; }
+inline bool vgfOn() { static const bool on = !(getenv("AF3_VGF") && !atoi(getenv("AF3_VGF"))); return on; }     // (default on; AF3_VGF=0 off)
 // (#864, claude) how many of the fused 8-bit outer product's `shift` powers of two go into its inputs, not onto its sums: those are f16 accumulators
 // over all MSA rows, and on job mixtures above 1,408 tokens the last MSA block's ran past 65504 (three of three such jobs lost the trunk there; a larger
 // divisor AF3_OPM_P8_DIV does nothing, it comes after the sums). Above that length one power more: at 1,024 rows the e4m3 P's 448 binds first then,
