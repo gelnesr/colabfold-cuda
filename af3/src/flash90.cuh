@@ -218,7 +218,7 @@ inline void spFoldReset() {
   SP_LIST_RESET = true;
   SPARSE_SELECT_PASS = true;
 }
-inline int spGatePct(int n, bool is8) { static const int v = getenv("AF3_FL_SP_GATE") ? atoi(getenv("AF3_FL_SP_GATE")) : -1; return v >= 0 ? v : (is8 && sp8_600On(n) ? 75 : 0); }
+inline int spGatePct(int n, bool is8) { static const int v = getenv("AF3_FL_SP_GATE") ? atoi(getenv("AF3_FL_SP_GATE")) : -1; return v >= 0 ? v : ((is8 && (sp8_600On(n) || (sp8_400On(n) && sp8_400Env() == 1))) ? 75 : 0); }
 // (claude 12-30, AF3_FL_SP_PROBE, default 1, 0 = off: under the density gate pass 0 runs the sparse kernel in the eight sampled slots only, every
 // other call dense, and the gate is read at pass 1 instead of 2: a job sent to dense pays for eight selections, not for two sparse passes. 16 natural
 // jobs of 577..768 tokens: trunk of the five gated ones +.9 -> +.1 pct over dense, the eleven sparse ones -3.45 -> -3.3; 8d9z's DockQ .30 -> .74)
