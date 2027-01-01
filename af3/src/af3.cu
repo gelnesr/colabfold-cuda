@@ -959,7 +959,13 @@ static int foldMain(int argc, char** argv) {
     cudaGraphExec_t trunkGraphSpReuse = nullptr;   // (#1244: zero-launch reuse graph when AF3_FL_SP_SEL skips selector)
     cudaGraphExec_t ttGraph[2] = { nullptr, nullptr };
     bool ttSized[2] = { false, false };
-    auto destroyTrunkGraphs = [&]() {
+    int trunkCapPass = -1;     // (the pass trunkGraph was captured at: its spare's key)
+    auto destroyTrunkGraphs = [&](bool keep = false) {
+      if (keep && graphReuseOn() && trunkGraph && trunkCapPass >= 0) {     // (kept for the next fold's capture at that pass, AF3_GRAPH_REUSE)
+        graphSpareKeep(GRAPH_SPARE_MAIN[trunkCapPass], trunkGraph, t.n, trunkGraphA != nullptr);
+        if (trunkGraphA) graphSpareKeep(GRAPH_SPARE_A[trunkCapPass], trunkGraphA, t.n, true);
+      }
+      trunkCapPass = -1;
       if (trunkGraph)        { CK(cudaGraphExecDestroy(trunkGraph));        trunkGraph        = nullptr; }
       if (trunkGraphA)       { CK(cudaGraphExecDestroy(trunkGraphA));       trunkGraphA       = nullptr; }
       if (trunkGraphSpReuse) { CK(cudaGraphExecDestroy(trunkGraphSpReuse)); trunkGraphSpReuse = nullptr; }
@@ -968,6 +974,7 @@ static int foldMain(int argc, char** argv) {
         ttSized[q] = false;
       }
     };
+    graphSparesDropOtherN(t.n);     // (a fold of another length: the last one's spares go now)
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
     // contacts-PP-of-NN.u8, n*n bytes, probability * 255
@@ -1469,7 +1476,7 @@ static int foldMain(int argc, char** argv) {
           const bool prevTT = TRUNK_TOMA_PASS;
           const int prevTTPh = TRUNK_TOMA_PHASE;
           const bool ttPhaseOnlyFlip = (prevTT && wantTT && prevTTPh != wantTTPh && wantC == lfmath::TRUNK_COARSE && wantTK == fl90::TRI_KEY_PASS && wantSp == fl90::SPARSE_PASS);
-          if (!ttPhaseOnlyFlip) destroyTrunkGraphs();
+          if (!ttPhaseOnlyFlip) destroyTrunkGraphs(true);     // (a form change: the pass's graph kept for the next fold, AF3_GRAPH_REUSE)
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
           fl90::SPARSE_PASS = wantSp;
@@ -1617,6 +1624,7 @@ static int foldMain(int argc, char** argv) {
         usedCapSplit = capSplit;
         cudaGraph_t g;
         CAP_SPLIT_AT = shardGraph ? -1 : capSplit; CAP_SPLIT_CNT = 0; CAP_SPLIT_A = nullptr; CAP_SPLIT_FAIL = false;
+        CAP_SPLIT_N = t.n; CAP_SPLIT_PASS = pass; CAP_SPLIT_A_UPDATED = 0;
         if (orbitReuse) fl90::splist::orbit::begin(t.n, !fp8TriHopper());
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
         recyclePass();
@@ -1624,7 +1632,16 @@ static int foldMain(int argc, char** argv) {
         if (orbitReuse) fl90::splist::orbit::finish();
         CAP_SPLIT_AT = -1;
         if (!useReuseGraph && !useTTGraph) trunkGraphA = CAP_SPLIT_A;
-        const cudaError_t made = CAP_SPLIT_FAIL ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&activeGraph, g, 0);
+        // (the reuse only for the plain trunk graph: the sparse-reuse and coarse graphs instantiate as before)
+        GraphSpare noSpare;
+        int mainUpdated = 0;
+        const bool plainGraph = !useReuseGraph && !useTTGraph;
+        const cudaError_t made = CAP_SPLIT_FAIL ? cudaErrorMemoryAllocation
+                               : instantiateReuse(&activeGraph, g, plainGraph ? GRAPH_SPARE_MAIN[pass] : noSpare, t.n, plainGraph && trunkGraphA != nullptr, &mainUpdated);
+        if (made == cudaSuccess && plainGraph) trunkCapPass = pass;
+        if (graphReuseSay()) fprintf(stderr, "graphreuse: n=%d pass=%d graph=%s split=%d partA=%s main=%s\n", t.n, pass,
+                                     plainGraph ? "trunk" : useTTGraph ? "coarse(not reused)" : "sparse-reuse(not reused)", trunkGraphA ? 1 : 0,
+                                     trunkGraphA ? graphReuseHow(CAP_SPLIT_A_UPDATED) : "-", made == cudaSuccess ? graphReuseHow(mainUpdated) : "failed");
         CK(cudaGraphDestroy(g));
         if (made == cudaErrorMemoryAllocation && !useReuseGraph && !useTTGraph && trunkGraphA) {     // (q534: part A already ran - cannot redo half a pass)
           fprintf(stderr, "AF3_CAPSPLIT: part B of the trunk graph did not fit\n"); lfExit(1);
@@ -1737,7 +1754,7 @@ static int foldMain(int argc, char** argv) {
     fl90::TRI_KEY_PLAN.ready = false;
     fl90::TRI_KEY_PLAN.fusedReady = false;
     triP8EndFold();
-    destroyTrunkGraphs();
+    destroyTrunkGraphs(true);
     // (trunklook above: the two looks below copied behind the trunk and read after the preparation is queued)
     const bool lookLater = (HOST_GAP & 1) && mg::WORLD == 1 && !sharded(t) && framesDir.empty() && !shortPair(pairs, t.C) && !fl90::V8T_MISS &&
                            !saveEmbeddings && !saveDistogram && !STAGES && !M.flag("trunk.dialect.structuralTokens") &&

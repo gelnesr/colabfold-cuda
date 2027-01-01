@@ -5342,10 +5342,50 @@ inline void singleTrackJoin() {
 inline LF_TLS int CAP_SPLIT_AT = -1, CAP_SPLIT_CNT = 0;
 inline LF_TLS cudaGraphExec_t CAP_SPLIT_A = nullptr;
 inline LF_TLS bool CAP_SPLIT_FAIL = false;
+// (AF3_GRAPH_REUSE, default on: the trunk's recycle-graph execs outlive the fold, and the next fold's capture of the same length and
+// the same split is applied to them with cudaGraphExecUpdate - the same topology, so the same kernels and arguments as a fresh
+// instantiate - instead of instantiating again. Only cudaErrorGraphExecUpdateFailure (another topology) falls back to the instantiate;
+// any other error is fatal. Updates take effect at the next launch, never a running one. A spare is kept only by the fold's end
+// (destroyTrunkGraphs(true)) and dropped when a fold of another length (or on another device) starts. AF3_GRAPH_REUSE_SAY=1 prints each capture's outcome)
+inline bool graphReuseOn() { static const bool on = !(getenv("AF3_GRAPH_REUSE") && !atoi(getenv("AF3_GRAPH_REUSE"))); return on; }
+inline bool graphReuseSay() { static const bool on = getenv("AF3_GRAPH_REUSE_SAY") && atoi(getenv("AF3_GRAPH_REUSE_SAY")); return on; }
+struct GraphSpare { cudaGraphExec_t exec = nullptr; int n = -1; bool split = false; int dev = -1; };
+inline int graphReuseDev() { int d = -1; CK(cudaGetDevice(&d)); return d; }
+// (by the pass the graph was captured at - a fold captures its forms at the same passes each time - part A of a split pass, and the
+// rest of it or the whole pass)
+inline LF_TLS std::map<int, GraphSpare> GRAPH_SPARE_A, GRAPH_SPARE_MAIN;
+inline void graphSpareDrop(GraphSpare& s) { if (s.exec) CK(cudaGraphExecDestroy(s.exec)); s = GraphSpare{}; }
+inline void graphSparesDropOtherN(int n) {     // (and another device's)
+  const int dev = graphReuseDev();
+  for (auto* m : { &GRAPH_SPARE_A, &GRAPH_SPARE_MAIN })
+    for (auto it = m->begin(); it != m->end();) { if (it->second.n != n || it->second.dev != dev) { graphSpareDrop(it->second); it = m->erase(it); } else ++it; }
+}
+// (e is taken by reference and nulled: the caller's own destroy that follows then skips it)
+inline void graphSpareKeep(GraphSpare& s, cudaGraphExec_t& e, int n, bool split) {
+  graphSpareDrop(s);
+  s.exec = e; s.n = n; s.split = split; s.dev = graphReuseDev(); e = nullptr;
+}
+// *how: 1 = updated; instantiated fresh: 0 = no spare, -1 = the spare was of another length, split or device (dropped unused),
+// -2 = cudaErrorGraphExecUpdateFailure (another topology: spare dropped)
+inline cudaError_t instantiateReuse(cudaGraphExec_t* exec, cudaGraph_t g, GraphSpare& s, int n, bool split, int* how) {
+  *how = 0;
+  if (s.exec && (s.n != n || s.split != split || s.dev != graphReuseDev())) { graphSpareDrop(s); *how = -1; }
+  if (s.exec) {
+    cudaGraphExecUpdateResultInfo info{};
+    const cudaError_t u = cudaGraphExecUpdate(s.exec, g, &info);
+    if (u == cudaSuccess) { *exec = s.exec; s = GraphSpare{}; *how = 1; return cudaSuccess; }
+    if (u != cudaErrorGraphExecUpdateFailure) CK(u);
+    (void)cudaGetLastError();     // (the update's own failure, not an earlier one: any other error stopped above)
+    graphSpareDrop(s); *how = -2;
+  }
+  return cudaGraphInstantiate(exec, g, 0);
+}
+inline const char* graphReuseHow(int how) { return how == 1 ? "updated" : how == -1 ? "fresh(other-n/split/device)" : how == -2 ? "fresh(update-failed)" : "fresh"; }
+inline LF_TLS int CAP_SPLIT_N = -1, CAP_SPLIT_PASS = -1, CAP_SPLIT_A_UPDATED = 0;
 inline void capSplitCut() {
   cudaGraph_t g;
   CK(cudaStreamEndCapture(STREAM, &g));
-  const cudaError_t made = cudaGraphInstantiate(&CAP_SPLIT_A, g, 0);
+  const cudaError_t made = instantiateReuse(&CAP_SPLIT_A, g, GRAPH_SPARE_A[CAP_SPLIT_PASS], CAP_SPLIT_N, true, &CAP_SPLIT_A_UPDATED);
   CK(cudaGraphDestroy(g));
   if (made == cudaErrorMemoryAllocation) { cudaGetLastError(); CAP_SPLIT_A = nullptr; CAP_SPLIT_FAIL = true; }   // (nothing ran: the caller redoes the whole pass)
   else { CK(made); if (!CAP_SPLIT_FAIL) CK(cudaGraphLaunch(CAP_SPLIT_A, STREAM)); }
