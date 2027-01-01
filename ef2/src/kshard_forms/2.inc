@@ -87,6 +87,10 @@ template __global__ void tri90::transIn90K<true, false, 1024, false>(const __gri
 template __global__ void tri90::transIn90K<true, false, 1024, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 512, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 512, true>(const __grid_constant__ tri90::TParams);
+#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
+template __global__ void tri90::transIn90K<true, false, 0, false>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90K<true, false, 0, true>(const __grid_constant__ tri90::TParams);
+#endif
 template __global__ void tri90::triOutIn90K<tri90::OIEParams, false, true>(const __grid_constant__ tri90::OIEParams);
 template __global__ void tri90::triOutIn90K<tri90::OIEParams, true, true>(const __grid_constant__ tri90::OIEParams);
 template __global__ void tri90::triOutIn90K<tri90::OIParams, false, true>(const __grid_constant__ tri90::OIParams);
