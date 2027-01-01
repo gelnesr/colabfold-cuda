@@ -2605,6 +2605,7 @@ static int foldMain(int argc, char** argv) {
         fl90::SPARSE_PASS = true;
       }
       cudaGraphExec_t confGraph = nullptr;
+      if (useConfGraph) graphKeyedBegin(1);
       bool confGraphFailed = false;
       for (int k = 0; k < (int)cn; ++k) {
         if (wantConfSp) {
@@ -2637,7 +2638,7 @@ static int foldMain(int argc, char** argv) {
           CK(cudaStreamEndCapture(STREAM, &cg));
           CONF_GRAPH_SKIP_D2H = false;
           CONF_DEFER = nullptr;
-          const cudaError_t made = cudaGraphInstantiate(&confGraph, cg, 0);
+          const cudaError_t made = instantiateKeyed(&confGraph, cg, 1, "conf/n" + std::to_string(t.n) + "/k" + std::to_string(cn));
           CK(cudaGraphDestroy(cg));
           if (made == cudaErrorMemoryAllocation) {
             cudaGetLastError(); confGraph = nullptr; confGraphFailed = true;
@@ -2662,7 +2663,7 @@ static int foldMain(int argc, char** argv) {
         if (k == 0) scoringStarted.get();
         finishSampleHost(k);
       }
-      if (confGraph) { CK(cudaGraphExecDestroy(confGraph)); confGraph = nullptr; }
+      retireGraph(confGraph);
       if (wantConfSp) {
         fl90::SPARSE_PASS = false;
         fl90::SPARSE_SELECT_PASS = true;

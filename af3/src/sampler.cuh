@@ -1543,6 +1543,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         if (afw.ffnE8) lfmath::ATOM_FFN_E8_USED = true;
       }
       destroyDiffusionGraphs(*dfOpt);
+      graphKeyedBegin(0); DF_GRAPH_SEQ = 0;
+      DF_GRAPH_SHAPE = "/b" + std::to_string(seeds.size()) + "/m" + std::to_string(mask.size()) + "/s" + std::to_string(steps);
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
       auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0) {
       // (the step's slice of the single conditioning has no reader when the transformer takes its per-level products ready made:
@@ -1667,7 +1669,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #endif
         captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive, tomaPhase0);
         cudaGraphExec_t exec = nullptr;
-        CK(cudaGraphInstantiate(&exec, outer, 0));
+        CK(instantiateKeyed(&exec, outer, 0, "df" + std::to_string(DF_GRAPH_SEQ++) + DF_GRAPH_SHAPE));
         CK(cudaGraphDestroy(outer));
         return exec;
       };
@@ -1702,7 +1704,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         captureBody(np1.conditional.phGraph_out[0], condH1, p1StopAt, p1BodySteps);
         lfmath::DIFF_LATE_1A = false;
         cudaGraphExec_t exec = nullptr;
-        CK(cudaGraphInstantiate(&exec, outer, 0));
+        CK(instantiateKeyed(&exec, outer, 0, "df" + std::to_string(DF_GRAPH_SEQ++) + DF_GRAPH_SHAPE));
         CK(cudaGraphDestroy(outer));
         return exec;
       };
@@ -1869,13 +1871,13 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         }
         lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false;
         cudaGraphExec_t exec = nullptr;
-        CK(cudaGraphInstantiate(&exec, outer, 0));
+        CK(instantiateKeyed(&exec, outer, 0, "df" + std::to_string(DF_GRAPH_SEQ++) + DF_GRAPH_SHAPE));
         CK(cudaGraphDestroy(outer));
         dfOpt->graph = exec; dfOpt->graphInput = nullptr;
         CK(cudaGraphLaunch(exec, STREAM));
         std::vector<float> positions = download(dX, all3);
         dumpTomaTrace(1, unroll);
-        if (headExec) CK(cudaGraphExecDestroy(headExec));
+        if (headExec) retireGraph(headExec);
         return positions;
       }
       // (#1131: one more phase boundary, at trimCut. Every phase is a WHILE node of one joined graph and a whole number of bodies;
@@ -1917,12 +1919,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           }
           lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = false;
           cudaGraphExec_t exec = nullptr;
-          CK(cudaGraphInstantiate(&exec, outer, 0));
+          CK(instantiateKeyed(&exec, outer, 0, "df" + std::to_string(DF_GRAPH_SEQ++) + DF_GRAPH_SHAPE));
           CK(cudaGraphDestroy(outer));
           dfOpt->graph = exec; dfOpt->graphInput = nullptr;
           CK(cudaGraphLaunch(exec, STREAM));
           std::vector<float> positions = download(dX, all3);
-          CK(cudaGraphExecDestroy(headExec));
+          retireGraph(headExec);
           return positions;
         }
         lfmath::DTRIM_LATE = trimCut <= steps;                                     // (no room for the phases: the finer rounding throughout)
@@ -1938,7 +1940,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         lfmath::DIFF_LATE_1A = false;
         std::vector<float> positions = download(dX, all3);
         // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
-        if (headExec) CK(cudaGraphExecDestroy(headExec));
+        if (headExec) retireGraph(headExec);
         return positions;
       }
       // Two-phase captured loop: Phase 0 (steps 2..cutStep-1, sigma >= lateSigma) then Phase 1 (steps cutStep..steps, sigma < lateSigma).
@@ -1965,7 +1967,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         dfOpt->graphInput = nullptr;
         CK(cudaGraphLaunch(dfOpt->graph, STREAM));
         std::vector<float> positions = download(dX, all3);
-        if (p0HeadExec) CK(cudaGraphExecDestroy(p0HeadExec));
+        if (p0HeadExec) retireGraph(p0HeadExec);
         return positions;
       }
       cudaGraphExec_t p0HeadExec = nullptr, p0MainExec = nullptr, p1HeadExec = nullptr, p1MainExec = nullptr;
@@ -1993,9 +1995,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       dfOpt->graph = p1MainExec ? p1MainExec : p1HeadExec;
       dfOpt->graphInput = nullptr;
       std::vector<float> positions = download(dX, all3);
-      if (p0HeadExec) CK(cudaGraphExecDestroy(p0HeadExec));
-      if (p0MainExec) CK(cudaGraphExecDestroy(p0MainExec));
-      if (p1MainExec && p1HeadExec) CK(cudaGraphExecDestroy(p1HeadExec));
+      if (p0HeadExec) retireGraph(p0HeadExec);
+      if (p0MainExec) retireGraph(p0MainExec);
+      if (p1MainExec && p1HeadExec) retireGraph(p1HeadExec);
       return positions;
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
