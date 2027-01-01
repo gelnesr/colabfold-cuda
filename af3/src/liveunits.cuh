@@ -156,10 +156,9 @@ inline void compactTransitions(int seg, bool f32) {
     float *W1 = const_cast<float*>(M.dev(n1)), *W2 = const_cast<float*>(M.dev(n2));
     if (!live) CK(cudaMemsetAsync(W2, 0, (size_t)l.I * l.C * 4, STREAM));
     int K = std::max(GRAN, (live + GRAN - 1) / GRAN * GRAN);
-    // (Hopper's one-kernel transition at 256 channels is built for 1,024 and 512 units, and 1,024 there beats two passes at 640 or more)
-#if !LF_LIVE_UNITS_256_GRAN
-    if (l.C == 256 && hopperKernels()) K = K <= 512 ? std::min(512, l.I) : l.I;
-#endif
+    // (Hopper's one-kernel transition at 256 channels is built for 1,024 and 512 units, and 1,024 there beats two passes at 640 or more;
+    // under --approx=2 its runtime-width form takes any multiple of 128 where LF_LIVE_UNITS_256_GRAN is on: live256_gran.h)
+    if (l.C == 256 && hopperKernels() && !(LF_LIVE_UNITS_256_GRAN && approxAllowed(2))) K = K <= 512 ? std::min(512, l.I) : l.I;
     if (K >= l.I) continue;
     order.resize(K); std::sort(order.begin(), order.end());
     keeps.push_back(std::move(order));
