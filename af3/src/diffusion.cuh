@@ -2275,7 +2275,7 @@ __global__ void x8MixRowsK(const half* __restrict__ src, half* __restrict__ dst,
 // gatedAddAdaLnBundledK bit-for-bit, with all 6 scale/shift loads hoisted (either before PDL_WAIT
 // when PRE_ALL=true, or batched before reduction when PRE_ALL=false) to prevent late-load serialization.
 inline LF_TLS int ADALN_Y8 = 0; // (#1238, AF3_DIFF_Y8=1 e5m2 / 2 e4m3 x0.25: 1-byte y input format for gatedAddAdaLnW32K, cleared on consume)
-template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false, bool E8X = false, bool FAST_A2 = false, bool ACT_F16 = false, bool BCAST = false, bool SH_COND = false, int Y8_FMT = 0>
+template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false, bool E8X = false, bool FAST_A2 = false, bool ACT_F16 = false, bool BCAST = false, bool SH_COND = false, int Y8_FMT = 0, bool CPC = false>
 __global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : (SH_COND ? 8 : (Y8_FMT ? 6 : (MB5 ? 5 : 4))))
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
@@ -2360,6 +2360,24 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
       const __half2 h05_64 = __float2half2_rn((Y8_FMT == 2) ? (0.5f / 16.f) : (0.5f / 64.f)), h05 = __float2half2_rn(0.5f);
 #pragma unroll
       for (int h = 0; h < 3; ++h) aRaw[h] = ldAct8Raw(base + h * 256);
+      if constexpr (CPC) {
+        // (GENIE: the raw gate / scale / shift go to SMEM by cp.async from all 160 threads and the y loads are issued before the
+        //  CTA barrier, so a block launched after the GEMM has finished waits one memory round trip instead of two; the
+        //  sigmoids are applied where the values are read - the same function of the same halves, so the same bytes)
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          const int i = (int)threadIdx.x + k * 160;
+          if (i < 288) {
+            const int kind = i / 96, rem = i - kind * 96, hh = rem >> 5, ln = rem & 31;
+            const half* src = (kind == 0 ? gate + token * (unsigned)ldg : (kind == 1 ? scale : shift) + token * (unsigned)lds) + ln * 8 + hh * 256;
+            const uint32_t dst = (uint32_t)__cvta_generic_to_shared(&sCond[kind][hh][ln]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src) : "memory");
+          }
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        PDL_WAIT();
+        PDL_TRIGGER();
+      } else {
       if (warp == 0) {
 #pragma unroll
         for (int h = 0; h < 3; ++h)
@@ -2376,6 +2394,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
       __syncthreads();
       PDL_WAIT();
       PDL_TRIGGER();
+      }
       auto cvtE8x4 = [](__half2 a, __half2 b) __attribute__((always_inline)) -> uint32_t {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         uint16_t lo, hi;
@@ -2396,10 +2415,14 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
 #pragma unroll
         for (int h = 0; h < 3; ++h) upd[h] = *reinterpret_cast<const uint4*>(y + base + h * 256);
       }
+      if constexpr (CPC) {
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+      }
       float s = 0.f, ss = 0.f;
 #pragma unroll
       for (int h = 0; h < 3; ++h) {
-        const uint4 gS = sCond[0][h][lane];
+        const uint4 gS = CPC ? sigmH2u4c(sCond[0][h][lane], h05_64) : sCond[0][h][lane];
         const __half2* g2 = reinterpret_cast<const __half2*>(&gS);
         uint4 yU;
         if constexpr (Y8_FMT > 0) {
@@ -2450,7 +2473,7 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
       const __half2 invH2 = __float2half2_rn(inv), meanH2 = __float2half2_rn(mean), e8h2 = __float2half2_rn(e8);
 #pragma unroll
       for (int h = 0; h < 3; ++h) {
-        const uint4 scS = sCond[1][h][lane];
+        const uint4 scS = CPC ? sigmH2u4c(sCond[1][h][lane], h05) : sCond[1][h][lane];
         const uint4 shS = sCond[2][h][lane];
         const __half2* sc2 = reinterpret_cast<const __half2*>(&scS);
         const __half2* sh2 = reinterpret_cast<const __half2*>(&shS);
@@ -3679,7 +3702,7 @@ __device__ __forceinline__ void adalnE8Lb12EmitChunk(uint8_t* dstBase, uint4 a, 
 
 // 1-wave Hopper E8 AdaLN (both X8MIX=true pre-QKVG and X8MIX=false pre-upSwiglu): REG:32 STACK:0 SHARED:4096 -> 12 CTAs/SM (1,584 >= 1,400) under MaxShared.
 // Packs (inv, |e8|) into one 32-bit half2 reg + in-place subMean + post-subMean index recompute & memory-ordered PTX chunks -> 100% bit-exact with adaLnNoResW32K<true,true,8>.
-template <int LB = 12, bool X8MIX = true>
+template <int LB = 12, bool X8MIX = true, bool CPC = false>
 __global__ void __launch_bounds__(160, LB)
 adaLnNoResE8Lb12K(const half* __restrict__ act, const half* __restrict__ scale, const half* __restrict__ shift,
                   int lds, half* __restrict__ out, int period, float e8, uint64_t aProp) {
@@ -3700,7 +3723,23 @@ adaLnNoResE8Lb12K(const half* __restrict__ act, const half* __restrict__ scale, 
     return make_uint4(sigmU32(u.x), sigmU32(u.y), sigmU32(u.z), sigmU32(u.w));
   };
   __shared__ uint4 sCond[2][3][32];
-  {
+  __shared__ uint4 sRawN[CPC ? 2 : 1][3][32];
+  if constexpr (CPC) {
+    // (GENIE: raw scale / shift by cp.async from all threads; the act loads go out before the barrier, then warp 0 applies the
+    //  sigmoid into the same sCond the PTX epilogue reads: one memory round trip for a late block instead of two, same bytes)
+    const size_t token = (size_t)blockIdx.x;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int i = (int)threadIdx.x + k * 160;
+      if (i < 192) {
+        const int kind = i / 96, rem = i - kind * 96, hh = rem >> 5, ln = rem & 31;
+        const half* src = (kind == 0 ? scale : shift) + token * (unsigned)lds + ln * 8 + hh * 256;
+        const uint32_t dst = (uint32_t)__cvta_generic_to_shared(&sRawN[kind][hh][ln]);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src) : "memory");
+      }
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  } else {
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, c0 = lane * 8u;
     const size_t token = (size_t)blockIdx.x;
     if (warp == 0) {
@@ -3713,7 +3752,7 @@ adaLnNoResE8Lb12K(const half* __restrict__ act, const half* __restrict__ scale, 
       sCond[1][2][lane] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + 512));
     }
   }
-  __syncthreads();
+  if constexpr (!CPC) __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
   auto ldAct = [&](const half* p16) __attribute__((always_inline)) -> uint4 {
@@ -3729,6 +3768,19 @@ adaLnNoResE8Lb12K(const half* __restrict__ act, const half* __restrict__ scale, 
     a0 = ldAct(act + base);
     a1 = ldAct(act + base + 256);
     a2 = ldAct(act + base + 512);
+  }
+  if constexpr (CPC) {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncthreads();
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp == 0) {
+#pragma unroll
+      for (int h = 0; h < 3; ++h) sCond[0][h][lane] = sigmU4(sRawN[0][h][lane]);
+    } else if (warp == 1) {
+#pragma unroll
+      for (int h = 0; h < 3; ++h) sCond[1][h][lane] = sRawN[1][h][lane];
+    }
+    __syncthreads();
   }
   float s = 0.f, ss = 0.f;
   auto accU4ExactLA = [&](uint4 a) __attribute__((always_inline)) -> void {
@@ -3829,13 +3881,15 @@ inline void launchAdaLnNoRes(bool usePdl, const half* act, const half* scale, co
     if (lb12E8Env >= 2 || (shEnv >= 1 && w12 < w8)) {
       const float e8s = adalnE8Mix(e8);
       if (e8s < 0.f) {
-        auto ks = adaLnNoResE8Lb12K<12, true>;
+        static const bool cpcN = !(getenv("AF3_GAA_CPC") && !atoi(getenv("AF3_GAA_CPC")));   // (GENIE)
+        auto ks = cpcN ? adaLnNoResE8Lb12K<12, true, true> : adaLnNoResE8Lb12K<12, true>;
         static LF_TLS bool cSet12E8T = false;
         if (!cSet12E8T) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet12E8T = true; }
         if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, e8s, aProp);
         else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, e8s, aProp);
       } else {
-        auto ks = adaLnNoResE8Lb12K<12, false>;
+        static const bool cpcN = !(getenv("AF3_GAA_CPC") && !atoi(getenv("AF3_GAA_CPC")));   // (GENIE)
+        auto ks = cpcN ? adaLnNoResE8Lb12K<12, false, true> : adaLnNoResE8Lb12K<12, false>;
         static LF_TLS bool cSet12E8F = false;
         if (!cSet12E8F) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet12E8F = true; }
         if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, e8s, aProp);
@@ -3925,7 +3979,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                         constexpr int F = decltype(fmtTag)::value;
                         const float e8y = adalnE8Mix(ADALN_E8);
                         if (gaaShCond8) {
-                          auto ks = gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, true, F>;
+                          static const bool cpc = !(getenv("AF3_GAA_CPC") && !atoi(getenv("AF3_GAA_CPC")));   // (GENIE: cp.async cond + early y)
+                          auto ks = cpc ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, true, F, true>
+                                        : gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, true, F>;
                           static LF_TLS bool c8y = false;
                           if (!c8y && gaaShCond8Env != 2) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); c8y = true; }
                           if (pdl8) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, e8y, aProp, (uint8_t*)nullptr);
@@ -3942,7 +3998,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                       return;
                     }
                     if (gaaShCond8) {
-                      auto ks = gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, true>;
+                      static const bool cpc = !(getenv("AF3_GAA_CPC") && !atoi(getenv("AF3_GAA_CPC")));   // (GENIE: cp.async cond + early y)
+                      auto ks = cpc ? gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, true, 0, true>
+                                    : gatedAddAdaLnW32K<false, 1, true, true, true, true, true, false, true, true, false, true>;
                       static LF_TLS bool c8 = false;
                       if (!c8 && gaaShCond8Env != 2) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); c8 = true; }
                       const float e8s = adalnE8Mix(ADALN_E8);      // (#867: a FAST_A2 instance)
