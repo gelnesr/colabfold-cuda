@@ -5382,6 +5382,49 @@ inline cudaError_t instantiateReuse(cudaGraphExec_t* exec, cudaGraph_t g, GraphS
 }
 inline const char* graphReuseHow(int how) { return how == 1 ? "updated" : how == -1 ? "fresh(other-n/split/device)" : how == -2 ? "fresh(update-failed)" : "fresh"; }
 inline LF_TLS int CAP_SPLIT_N = -1, CAP_SPLIT_PASS = -1, CAP_SPLIT_A_UPDATED = 0;
+// (AF3_GRAPH_REUSE_KEYED, default on, a switch of its own: the same reuse by key for the execs built once a run - the sampler's loop
+// graphs (family 0) and the confidence head's (family 1). instantiateKeyed takes the key's spare - same device - with instantiateReuse's
+// rules; retireGraph keeps an exec this run made by key as the key's spare and destroys any other. The key carries the shape (tokens,
+// atoms, batch width, steps). graphKeyedBegin(family) starts a run: the family's record of live execs is forgotten (never a key found
+// by a handle from an earlier run), and a spare the previous run did not take is destroyed - at most one run's set per family is kept)
+inline bool graphKeyedOn() { static const bool on = !(getenv("AF3_GRAPH_REUSE_KEYED") && !atoi(getenv("AF3_GRAPH_REUSE_KEYED"))); return on; }
+struct KeyedSpare { cudaGraphExec_t exec = nullptr; int dev = -1; int fam = 0; int run = 0; };
+struct KeyedLive { cudaGraphExec_t exec; std::string key; int fam; };
+inline LF_TLS std::map<std::string, KeyedSpare> GRAPH_SPARES;
+inline LF_TLS std::vector<KeyedLive> GRAPH_LIVE;     // (this run's keyed execs, until retired)
+inline LF_TLS int GRAPH_KEYED_RUN[2] = { 0, 0 };
+inline void graphKeyedBegin(int fam) {
+  const int run = ++GRAPH_KEYED_RUN[fam];
+  for (auto it = GRAPH_LIVE.begin(); it != GRAPH_LIVE.end();) { if (it->fam == fam) it = GRAPH_LIVE.erase(it); else ++it; }
+  for (auto it = GRAPH_SPARES.begin(); it != GRAPH_SPARES.end();) {
+    if (it->second.fam == fam && it->second.run < run - 1) { if (it->second.exec) CK(cudaGraphExecDestroy(it->second.exec)); it = GRAPH_SPARES.erase(it); }
+    else ++it;
+  }
+}
+inline cudaError_t instantiateKeyed(cudaGraphExec_t* exec, cudaGraph_t g, int fam, const std::string& key) {
+  if (!graphKeyedOn()) return cudaGraphInstantiate(exec, g, 0);
+  GraphSpare s;
+  const auto it = GRAPH_SPARES.find(key);
+  if (it != GRAPH_SPARES.end()) { s.exec = it->second.exec; s.dev = it->second.dev; s.n = 0; GRAPH_SPARES.erase(it); }
+  int how = 0;
+  const cudaError_t e = instantiateReuse(exec, g, s, 0, false, &how);
+  if (e == cudaSuccess) GRAPH_LIVE.push_back({ *exec, key, fam });
+  if (graphReuseSay()) fprintf(stderr, "graphreuse: key=%s %s spares=%zu\n", key.c_str(), e == cudaSuccess ? graphReuseHow(how) : "failed", GRAPH_SPARES.size());
+  return e;
+}
+inline void retireGraph(cudaGraphExec_t& e) {
+  if (!e) return;
+  auto it = GRAPH_LIVE.end();
+  for (auto j = GRAPH_LIVE.begin(); j != GRAPH_LIVE.end(); ++j) if (j->exec == e) it = j;
+  if (it == GRAPH_LIVE.end()) { CK(cudaGraphExecDestroy(e)); e = nullptr; return; }
+  KeyedSpare& s = GRAPH_SPARES[it->key];
+  if (s.exec && s.exec != e) CK(cudaGraphExecDestroy(s.exec));
+  s.exec = e; s.dev = graphReuseDev(); s.fam = it->fam; s.run = GRAPH_KEYED_RUN[it->fam];
+  GRAPH_LIVE.erase(it);
+  e = nullptr;
+}
+inline LF_TLS int DF_GRAPH_SEQ = 0;      // (the sampler's execs of one run, keyed in build order - reset with graphKeyedBegin(0): load-bearing)
+inline LF_TLS std::string DF_GRAPH_SHAPE;  // (the run's shape, part of each key)
 inline void capSplitCut() {
   cudaGraph_t g;
   CK(cudaStreamEndCapture(STREAM, &g));

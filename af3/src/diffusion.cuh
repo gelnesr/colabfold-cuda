@@ -6973,7 +6973,7 @@ inline bool tomaTierStaggered(const DiffusionFold& f, int tier) {
   return false;
 }
 inline void destroyDiffusionGraphs(DiffusionFold& f) {
-  if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; }
+  retireGraph(f.graph);     // (a sampler loop's exec: its key's spare, AF3_GRAPH_REUSE_KEYED)
   for (int ti = 0; ti < 2; ++ti) {
     for (int ph = 0; ph < 2; ++ph) {
       if (f.tomaGraph[ti][ph]) { CK(cudaGraphExecDestroy(f.tomaGraph[ti][ph])); f.tomaGraph[ti][ph] = nullptr; }
@@ -9086,7 +9086,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
   if (needGraph) {     // (a batch of another size or phase: its own graph)
-    if (f.graph) CK(cudaGraphExecDestroy(f.graph));
+    retireGraph(f.graph);     // (it may be a sampler loop's keyed exec: every keyed exec leaves through retireGraph)
     cudaGraph_t g;
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
     denoiseCore(f, positionsNoisy, noiseLevel);
