@@ -170,5 +170,7 @@ template __global__ void toutgTin90K8H<3, 0>(const __grid_constant__ ParamsTT8 p
 template __global__ void toutgTin90K8H<3, 2>(const __grid_constant__ ParamsTT8 p);
 template __global__ void toutgTin90K8H<3, 3>(const __grid_constant__ ParamsTT8 p);
 template __global__ void toutgTin90K8H<3, 4>(const __grid_constant__ ParamsTT8 p);
+template __global__ void toutgTin90K8H<3, 0, 1>(const __grid_constant__ ParamsTT8 p);   // (GENIE: AF3_TT8_DZ)
+template __global__ void toutgTin90K8H<2, 0, 1>(const __grid_constant__ ParamsTT8 p);
 }
 #endif  // AF3_ONE_UNIT

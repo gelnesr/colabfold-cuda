@@ -296,6 +296,20 @@ struct LayTT8 {
   static constexpr int NTHR  = R * 128;
 };
 static_assert(LayTT8::SMEM <= 232448, "toutgTin90K8 shared memory");
+// (GENIE, AF3_TT8_DZ=1: R=2 warpgroups, each with a second z tile at P1_O, so the next tile's z load is issued a whole tile ahead)
+struct LayTT8D {
+  static constexpr int R = 2, WG_SZ = 57344;     // 16K sP + 16K sProd + 8K sOut + 16K sP1
+  static constexpr int P1_O  = 40960;
+  static constexpr int WO_O  = R * WG_SZ;        // 114,688
+  static constexpr int WG_O  = WO_O + 16384;
+  static constexpr int WIN_O = WG_O + 16384;
+  static constexpr int F_O   = WIN_O + 65536;
+  static constexpr int BAR_O = F_O + 1024;
+  static constexpr int SMEM  = BAR_O + (3 * R + 2) * 8 + 16;
+  static constexpr int I8_O = SMEM, SMEM_I8 = SMEM + 768;
+  static constexpr int NTHR  = R * 128;
+};
+static_assert(LayTT8D::SMEM_I8 <= 232448, "toutgTin90K8H DZ shared memory");
 
 struct ParamsTT8 {
   CUtensorMap mprod, mp, mwo, mwg, mwin, ma, mb;
@@ -308,7 +322,7 @@ struct ParamsTT8 {
 };
 template <int PROD_MODE = 0>
 __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8(const __grid_constant__ ParamsTT8 p);
-template <int PROD_MODE = 0, int I8T = 0>
+template <int PROD_MODE = 0, int I8T = 0, int DZ = 0>
 __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8H(const __grid_constant__ ParamsTT8 p);
 
 // ---- (16a2 pb8): standalone toutg90K sibling for L=400 Outgoing (R=2, NST=2, FOLD=true, 100% FP16/FP32 HGMMA) ----

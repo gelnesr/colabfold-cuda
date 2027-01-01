@@ -1203,6 +1203,14 @@ inline int tt8HaccMin() {
   return v;
 }
 
+// (GENIE: toutgTin90K8H with R=2 warpgroups and a double-buffered z tile - the next tile's z load goes out a whole tile ahead.
+//  Same per-tile math, same bytes. Default on from L >= AF3_TT8_DZ_MIN (500; at 400 the 2-warpgroup grid has too few tiles per
+//  warpgroup and loses); AF3_TT8_DZ=0 off, 1 on at every length)
+inline bool tt8DzOn(int L) {
+  static const int e = getenv("AF3_TT8_DZ") ? atoi(getenv("AF3_TT8_DZ")) : -1;
+  static const int mn = getenv("AF3_TT8_DZ_MIN") ? atoi(getenv("AF3_TT8_DZ_MIN")) : 500;
+  return e > 0 || (e < 0 && L >= mn);
+}
 inline bool canFuseTin8(int L, int Lp, const float* gc, const float* bc, const float* gi, const float* bi,
                         const half* Wout, const half* Wg) {
   static const bool hopper = hopperKernels();
@@ -1267,15 +1275,27 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
         attrHP3 = true;
       }
       const int i8t = i8TrimMode();
-      if      (i8t == 4) trunkPdlLaunch<1>((toutgTin90K8H<3, 4>), gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
+      if (tt8DzOn(L) && i8t == 0) {
+        static LF_TLS bool attrDZ = false;
+        if (!attrDZ) { smemAttrNamed((toutgTin90K8H<3, 0, 1>), (size_t)LayTT8D::SMEM_I8, "tout90::toutgTin90K8H<3,DZ>"); attrDZ = true; }
+        const dim3 grD((unsigned)std::min((p.tiles + LayTT8D::R - 1) / LayTT8D::R, sms));
+        trunkPdlLaunch<1>((toutgTin90K8H<3, 0, 1>), grD, dim3(LayTT8D::NTHR), (size_t)LayTT8D::SMEM_I8, p);
+      } else if (i8t == 4) trunkPdlLaunch<1>((toutgTin90K8H<3, 4>), gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
       else if (i8t == 3) trunkPdlLaunch<1>((toutgTin90K8H<3, 3>), gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
       else if (i8t == 2) trunkPdlLaunch<1>((toutgTin90K8H<3, 2>), gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
       else               trunkPdlLaunch<1>((toutgTin90K8H<3>),    gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM_I8, p);
       PROD_P8.ran = true;
     } else if (PROD_P8.mode == 2) {
       static LF_TLS bool attrHP2 = false;
+      if (tt8DzOn(L)) {
+        static LF_TLS bool attrDZ2 = false;
+        if (!attrDZ2) { smemAttrNamed((toutgTin90K8H<2, 0, 1>), (size_t)LayTT8D::SMEM, "tout90::toutgTin90K8H<2,DZ>"); attrDZ2 = true; }
+        const dim3 grD((unsigned)std::min((p.tiles + LayTT8D::R - 1) / LayTT8D::R, sms));
+        trunkPdlLaunch<1>((toutgTin90K8H<2, 0, 1>), grD, dim3(LayTT8D::NTHR), (size_t)LayTT8D::SMEM, p);
+      } else {
       if (!attrHP2) { smemAttrNamed(toutgTin90K8H<2>, (size_t)LayTT8::SMEM, "tout90::toutgTin90K8H<2>"); attrHP2 = true; }
       trunkPdlLaunch<1>(toutgTin90K8H<2>, gr, dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM, p);
+      }
       PROD_P8.ran = true;
     } else if (PROD_P8.mode == 1) {
       static LF_TLS bool attrHP1 = false;
